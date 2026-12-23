@@ -1,0 +1,11 @@
+body { font-size: 16px; line-height: 1.6; }
+.main-container { max-width: 1180px !important; }
+h1.title { font-size: 32px; }
+h2 { margin-top: 44px; }
+p.caption, .caption { color: #555; font-size: 14px; font-style: normal; }
+table { width: auto !important; margin: 12px 0 20px; font-size: 15px; }
+pre { font-size: 13.5px; }
+.guides { border-top: 1px solid #ddd; border-bottom: 1px solid #ddd; padding: 8px 0; margin: 12px 0 24px; }
+.note { border-left: 4px solid #2F5D8A; background: #f5f7fa; padding: 10px 16px; margin: 18px 0; }
+.note p:last-child { margin-bottom: 0; }
+pre code { white-space: pre-wrap !important; }   /* long lines wrap instead of being cut */

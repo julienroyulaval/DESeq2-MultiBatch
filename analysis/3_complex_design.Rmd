@@ -1,0 +1,571 @@
+---
+title: "Guide 3. Complex design: adding genotypes"
+author: "Julien Roy"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r child="_guides.md"}
+```
+
+In guides 1 and 2, genotype was a single shift between c1 and c2, the same for every sex, day, batch and treatment. Here, the other effects may differ between genotypes. This raises four questions:
+
+1. How do we call a contrast when an effect exists once per genotype?
+2. When one genotype is more abundant, is "XY vs XX" the average of the genotypes, or an effect weighted by the number of samples?
+3. Is the batch effect the same in both genotypes?
+4. How large is the batch effect, compared with its interactions with sex and with genotype?
+
+All tests use the original counts, with batch in the design.
+
+```{r setup, message=FALSE, warning=FALSE}
+library(DESeq2)
+source("../R/MultiBatch.R")
+source("../R/plot_style.R")   # colours and plots shared by all the guides
+
+coldata <- read.csv("../data/coldata.csv", row.names = "SampleID", stringsAsFactors = TRUE)
+coldata$Day       <- factor(coldata$Day)
+coldata$Treatment <- relevel(coldata$Treatment, ref = "ctrl")
+
+counts <- as.matrix(read.csv("../data/counts.csv", row.names = 1, check.names = FALSE))
+colnames(counts) <- rownames(coldata)
+```
+
+## Genotype interactions in the design
+
+```{r design, message=FALSE}
+design_genotype <- ~ Day + Batch + Genotype + Sex + Sex:Batch + Sex:Day + Treatment +
+  Genotype:Sex + Genotype:Batch + Genotype:Day + Genotype:Treatment
+
+fit <- function(counts, coldata, design) DESeq(DESeqDataSetFromMatrix(counts, coldata, design), quiet = TRUE)
+
+dds <- fit(counts, coldata, design_genotype)
+resultsNames(dds)
+```
+
+**An interaction changes the meaning of the main coefficients.** `Sex_xy_vs_xx` was the sex effect for both genotypes. It is now the sex effect **in c1 only**, because c1 is the reference genotype. The sex effect in c2 is `Sex_xy_vs_xx` + `Genotypec2.Sexxy`. The same is true for day, batch and treatment.
+
+As in [guide 2](2_contrasts.html), contrast vectors are built from the names of the coefficients:
+
+```{r helper}
+contrast_vector <- function(dds, weights) {
+  coefs <- resultsNames(dds)
+  stopifnot(all(names(weights) %in% coefs))
+  v <- setNames(numeric(length(coefs)), coefs)
+  v[names(weights)] <- weights
+  v
+}
+call_contrast <- function(dds, v) results(dds, contrast = v, independentFiltering = FALSE)
+```
+
+## One genotype at a time
+
+Here is the effect of sex on G164 at day 0, with the genotypes separated:
+
+```{r g164, class.source="fold-hide", fig.width=7.5, fig.height=4.4}
+normalized <- counts(dds, normalized = TRUE)
+d <- data.frame(coldata, value = normalized["G164", ])[coldata$Day == "0", ]
+d$x     <- as.numeric(d$Sex) + spread(paste(d$Genotype, d$Sex), 0.045)
+d$panel <- paste("Genotype", d$Genotype)
+means <- aggregate(value ~ Sex + Genotype + panel, d, function(v) 2^mean(log2(v)))
+means$x <- as.numeric(means$Sex)
+
+ggplot(d, aes(x, value)) +
+  geom_line(data = means, colour = "grey50", linetype = 2) +
+  geom_segment(data = means, aes(x = x - 0.3, xend = x + 0.3, yend = value), linewidth = 0.8, colour = "grey25") +
+  geom_point(aes(colour = Genotype, shape = Batch), size = 2.4, stroke = 1) +
+  geom_text(data = means, aes(x = x + 0.34, label = fmt(value, 0)), hjust = 0, size = 3.7) +
+  facet_wrap(~ panel) +
+  scale_colour_manual(values = genotype_colours, guide = "none") +
+  scale_shape_manual(values = c(a = 16, b = 1), labels = c("Batch A", "Batch B")) +
+  scale_x_continuous(breaks = 1:2, labels = c("XX", "XY"), limits = c(0.55, 2.65)) + scale_y_log10() +
+  labs(title = "G164 at day 0: the sex effect is larger in c1 than in c2",
+       x = NULL, y = "Normalized count (log scale)")
+```
+
+*Each point is a sample (n = 6 per group). In this guide, colours show the genotype: green for c1, purple for c2. Bars and numbers are geometric means (averages on the log scale), because each group combines two batches.*
+
+```{r g164_values, echo=FALSE}
+mean_of <- function(g, s) means$value[means$Genotype == g & means$Sex == s]
+raw <- sapply(c(c1 = "c1", c2 = "c2"), function(g) log2(mean_of(g, "xy") / mean_of(g, "xx")))
+```
+
+From the plot, we expect a log2 fold change (LFC) of about log2(`r fmt(mean_of("c1","xy"),0)`/`r fmt(mean_of("c1","xx"),0)`) = `r fmt(raw["c1"])` in c1, and log2(`r fmt(mean_of("c2","xy"),0)`/`r fmt(mean_of("c2","xx"),0)`) = `r fmt(raw["c2"])` in c2. We can ask four questions about these two values. `Batchb.Sexxy` always has a weight of 0.5, to average the two batches.
+
+```{r four}
+sex_c1   <- contrast_vector(dds, c(Sex_xy_vs_xx = 1, Batchb.Sexxy = 0.5))
+sex_c2   <- contrast_vector(dds, c(Sex_xy_vs_xx = 1, Batchb.Sexxy = 0.5, Genotypec2.Sexxy = 1))
+sex_mean <- (sex_c1 + sex_c2) / 2    # weight of 0.5 on Genotypec2.Sexxy
+sex_diff <- sex_c2 - sex_c1          # Genotypec2.Sexxy alone
+```
+
+```{r four_plot, class.source="fold-hide", fig.width=8, fig.height=3.6}
+estimate <- function(dds, v, label = "", gene = "G164") {
+  r <- call_contrast(dds, v)[gene, ]
+  data.frame(label = label, lfc = r$log2FoldChange, se = r$lfcSE, p = r$pvalue, padj = r$padj)
+}
+four <- rbind(estimate(dds, sex_c1,   "1. Sex effect in c1"),
+              estimate(dds, sex_c2,   "2. Sex effect in c2"),
+              estimate(dds, sex_mean, "3. Average of c1 and c2"),
+              estimate(dds, sex_diff, "4. Difference, c2 minus c1"))
+plot_estimates(four, "G164: four contrasts from the same model")
+```
+
+The model agrees with the plot. The values are not identical, because the model also uses the day 1 samples.
+
+G164 is a good gene to learn with, but not a discovery: the difference between genotypes has a p value of `r fmt(four$p[4], 3)`, and an adjusted p value of `r fmt(four$padj[4])`. Across all 1,000 genes, the number whose sex effect differs significantly between genotypes is `r sum(call_contrast(dds, sex_diff)$padj < 0.05, na.rm = TRUE)`.
+
+## Contrasts for this design
+
+Each effect below is the average of the two genotypes, with a weight of 0.5 on the genotype interaction. Replace 0.5 by 0 to get the effect in c1, or by 1 to get the effect in c2.
+
+```{r table, class.source="fold-hide"}
+contrasts <- list(
+  "Treatment, XX"                        = c(Treatment_treat2_vs_ctrl = 1, Genotypec2.Treatmenttreat2 = 0.5),
+  "Treatment, XY"                        = c(Treatment_treat1_vs_ctrl = 1, Genotypec2.Treatmenttreat1 = 0.5),
+  "Photoperiod, XX"                      = c(Day_1_vs_0 = 1, Day1.Genotypec2 = 0.5),
+  "Photoperiod, XY"                      = c(Day_1_vs_0 = 1, Day1.Sexxy = 1, Day1.Genotypec2 = 0.5),
+  "Sex (XY vs XX), day 0"                = c(Sex_xy_vs_xx = 1, Batchb.Sexxy = 0.5, Genotypec2.Sexxy = 0.5),
+  "Sex (XY vs XX), day 1"                = c(Sex_xy_vs_xx = 1, Batchb.Sexxy = 0.5, Day1.Sexxy = 1, Genotypec2.Sexxy = 0.5),
+  "Genotype (c2 vs c1), day 0"           = c(Genotype_c2_vs_c1 = 1, Genotypec2.Sexxy = 0.5, Batchb.Genotypec2 = 0.5),
+  "Batch (B vs A), XX"                   = c(Batch_b_vs_a = 1, Batchb.Genotypec2 = 0.5),
+  "Batch (B vs A), XY"                   = c(Batch_b_vs_a = 1, Batchb.Sexxy = 1, Batchb.Genotypec2 = 0.5),
+  "Does the treatment effect differ between genotypes? XX" = c(Genotypec2.Treatmenttreat2 = 1),
+  "Does the treatment effect differ between genotypes? XY" = c(Genotypec2.Treatmenttreat1 = 1))
+
+knitr::kable(data.frame(
+  Question = names(contrasts),
+  Weights  = sapply(contrasts, function(w) paste(ifelse(w == 1, "", paste0(w, " × ")), "`", names(w), "`", sep = "", collapse = " + ")),
+  Genes    = sapply(contrasts, function(w) sum(call_contrast(dds, contrast_vector(dds, w))$padj < 0.05, na.rm = TRUE)),
+  row.names = NULL), col.names = c("Question", "Weights (all others are 0)", "Genes, adjusted p < 0.05"))
+```
+
+### A lighter design: treatment by genotype only
+
+The article suggests a design with a single genotype interaction:
+
+```{r article}
+design_article <- ~ Sex + Day + Batch + Genotype + Sex:Day + Sex:Batch + Treatment + Treatment:Genotype
+dds_article <- fit(counts, coldata, design_article)
+
+# typical standard error of "does the effect of treat1 differ between genotypes?"
+c(article = median(results(dds_article, name = "Genotypec2.Treatmenttreat1")$lfcSE),
+  full    = median(results(dds,         name = "Genotypec2.Treatmenttreat1")$lfcSE))
+```
+
+It is more precise, because it estimates fewer effects. But it assumes that sex, day and batch act the same way in both genotypes. If they do not, part of these differences ends up in the treatment. It is a good choice when the treatment is the only effect that you expect to depend on genotype.
+
+## When one genotype is more abundant
+
+Real experiments are rarely balanced. Let's keep all the c1 samples, but only one c2 replicate per group. c1 is now three times more abundant, **in both sexes**:
+
+```{r same}
+replicate_number <- ave(seq_len(nrow(coldata)), coldata$Genotype, coldata$Sex, coldata$Day,
+                        coldata$Batch, FUN = seq_along)
+
+kept <- coldata$Genotype == "c1" | replicate_number == 1
+dds_same <- fit(counts[, kept], coldata[kept, ], design_genotype)
+
+table(Sex = dds_same$Sex, Genotype = dds_same$Genotype, Day = dds_same$Day)[, , "0"]
+```
+
+Now call "XY vs XX at day 0" in two ways:
+
+```{r same_call}
+# contrast vector: average of the GENOTYPES
+by_genotype <- contrast_vector(dds_same, c(Sex_xy_vs_xx = 1, Batchb.Sexxy = 0.5, Genotypec2.Sexxy = 0.5))
+
+# model matrix: average of the SAMPLES
+sex_from_matrix <- function(dds) {
+  mod_mat <- model.matrix(design(dds), colData(dds))
+  colMeans(mod_mat[dds$Sex == "xy" & dds$Day == "0", ]) -
+    colMeans(mod_mat[dds$Sex == "xx" & dds$Day == "0", ])
+}
+by_sample <- sex_from_matrix(dds_same)
+
+by_genotype["Genotypec2.Sexxy"]
+by_sample["Genotypec2:Sexxy"]
+```
+
+```{r same_values, echo=FALSE}
+s1 <- estimate(dds_same, contrast_vector(dds_same, c(Sex_xy_vs_xx = 1, Batchb.Sexxy = 0.5)))
+s2 <- estimate(dds_same, contrast_vector(dds_same, c(Sex_xy_vs_xx = 1, Batchb.Sexxy = 0.5, Genotypec2.Sexxy = 1)))
+sg <- estimate(dds_same, by_genotype); ss <- estimate(dds_same, by_sample)
+```
+
+Only 2 of the 8 samples of each sex are c2, so the model matrix gives c2 a weight of 0.25 instead of 0.5. For G164:
+
+- **Average of the genotypes:** 0.5 × `r fmt(s1$lfc)` (c1) + 0.5 × `r fmt(s2$lfc)` (c2) = `r fmt(sg$lfc)`
+- **Weighted by sample count:** 0.75 × `r fmt(s1$lfc)` (c1) + 0.25 × `r fmt(s2$lfc)` (c2) = `r fmt(ss$lfc)`
+
+Both are correct answers, to different questions. The weight on the interaction is a slider between "only c1" and "only c2":
+
+```{r slider, class.source="fold-hide", fig.width=8, fig.height=4.4}
+slide <- do.call(rbind, lapply(seq(0, 1, 0.05), function(w) cbind(w = w, estimate(dds_same,
+  contrast_vector(dds_same, c(Sex_xy_vs_xx = 1, Batchb.Sexxy = 0.5, Genotypec2.Sexxy = w))))))
+marks <- slide[match(c(0, 0.25, 0.5, 1), round(slide$w, 2)), ]
+marks$text   <- paste0(c("c1 only", "Weighted by\nsample count", "Average of\nthe genotypes", "c2 only"), ": ", fmt(marks$lfc))
+marks$colour <- c(genotype_colours["c1"], "black", "black", genotype_colours["c2"])
+
+ggplot(slide, aes(w, lfc)) +
+  geom_hline(yintercept = 0, colour = "grey50", linetype = 2) +
+  geom_ribbon(aes(ymin = lfc - 1.96 * se, ymax = lfc + 1.96 * se), fill = "grey88") +
+  geom_line(linewidth = 0.8) +
+  geom_point(data = marks, aes(colour = I(colour)), size = 3.6) +
+  geom_text(data = marks, aes(label = text), hjust = c(0, 0, 0, 1), vjust = 0, nudge_y = c(0.14, 0.14, 0.14, 0.3),
+            size = 3.8, lineheight = 0.95) +
+  labs(title = "G164, XY vs XX: the answer depends on the weight given to c2",
+       x = "Weight given to genotype c2", y = "log2 fold change\n(band: 95% confidence interval)")
+```
+
+The interval is wider towards c2, which has only 2 samples per sex at day 0. For a gene with the same sex effect in both genotypes, the line is flat and the choice does not matter.
+
+## When the groups have different genotypes
+
+This case is more dangerous. Here, XX plants are mostly c1, and XY plants are mostly c2:
+
+```{r differ}
+kept <- replicate_number == 1 | (coldata$Sex == "xx" & coldata$Genotype == "c1") |
+                                (coldata$Sex == "xy" & coldata$Genotype == "c2")
+dds_differ <- fit(counts[, kept], coldata[kept, ], design_genotype)
+
+table(Sex = dds_differ$Sex, Genotype = dds_differ$Genotype, Day = dds_differ$Day)[, , "0"]
+```
+
+```{r weights, class.source="fold-hide", fig.width=11, fig.height=4}
+vector_weights <- function(dds) contrast_vector(dds, c(Sex_xy_vs_xx = 1, Batchb.Sexxy = 0.5, Genotypec2.Sexxy = 0.5))
+sets <- list("Balanced\nXX: 6 c1, 6 c2\nXY: 6 c1, 6 c2" = dds,
+             "More c1 in both sexes\nXX: 6 c1, 2 c2\nXY: 6 c1, 2 c2" = dds_same,
+             "Sexes differ\nXX: 6 c1, 2 c2\nXY: 2 c1, 6 c2" = dds_differ)
+all_weights <- unlist(lapply(unname(sets), function(d) list("Contrast\nvector" = vector_weights(d), "Model\nmatrix" = sex_from_matrix(d))),
+                      recursive = FALSE)
+plot_weights(all_weights, resultsNames(dds), leaks = c("Genotype_c2_vs_c1", "Batchb.Genotypec2"),
+             panel = rep(names(sets), each = 2),
+             title = "Weights for \"XY vs XX at day 0\" (red: genotype mixed into the sex effect)")
+```
+
+In the last panel, the model matrix gives weight to `Genotype_c2_vs_c1`. **This is no longer a sex effect only.** XY plants are 75% c2 and XX plants 25% c2, so half of the difference between genotypes (0.75 - 0.25) is added to the contrast. Genes that are higher in c2 will look higher in XY:
+
+```{r leak, class.source="fold-hide", fig.width=9, fig.height=4.4}
+genotype_effect <- c(Genotype_c2_vs_c1 = 1, Genotypec2.Sexxy = 0.5, Batchb.Genotypec2 = 0.5)
+leak <- do.call(rbind, lapply(names(sets)[2:3], function(n) {
+  d <- sets[[n]]
+  data.frame(panel = sub("\n.*", "", n),
+             genotype = call_contrast(d, contrast_vector(d, genotype_effect))$log2FoldChange,
+             error = call_contrast(d, sex_from_matrix(d))$log2FoldChange - call_contrast(d, vector_weights(d))$log2FoldChange)
+}))
+ggplot(leak, aes(genotype, error)) +
+  geom_hline(yintercept = 0, colour = "grey50", linetype = 2) +
+  geom_point(alpha = 0.35, size = 1.5) +
+  facet_wrap(~ panel) +
+  labs(title = "Sex effect: model matrix minus contrast vector (one point per gene)",
+       x = "Genotype effect, c2 vs c1 (log2 fold change)", y = "Difference between methods\n(log2 fold change)")
+```
+
+```{r leak_counts, echo=FALSE}
+in_matrix <- call_contrast(dds_differ, sex_from_matrix(dds_differ))$padj < 0.05
+in_vector <- call_contrast(dds_differ, vector_weights(dds_differ))$padj < 0.05
+stopifnot(max(abs(with(leak[leak$panel == "Sexes differ", ], error - 0.5 * genotype))) < 1e-6)
+```
+
+On the left, both sexes have the same proportions, and the difference between methods has no link with genotype. On the right, it is exactly half of the genotype effect. The model matrix calls `r sum(in_matrix, na.rm = TRUE)` genes at adjusted p < 0.05, and the contrast vector `r sum(in_vector, na.rm = TRUE)`. **The longer list is not the better one:** part of it is a genotype effect with the wrong label.
+
+### A safe way to use the model matrix
+
+Average the samples within each genotype first, then average the genotypes:
+
+```{r safe}
+group_mean <- function(mod_mat, genotype, keep, weights = c(c1 = 0.5, c2 = 0.5)) {
+  parts <- lapply(names(weights), function(g)
+    weights[[g]] * colMeans(mod_mat[keep & genotype == g, , drop = FALSE]))
+  Reduce(`+`, parts)
+}
+
+mod_mat <- model.matrix(design(dds_differ), colData(dds_differ))
+xy <- dds_differ$Sex == "xy" & dds_differ$Day == "0"
+xx <- dds_differ$Sex == "xx" & dds_differ$Day == "0"
+
+safe <- group_mean(mod_mat, dds_differ$Genotype, xy) - group_mean(mod_mat, dds_differ$Genotype, xx)
+all.equal(unname(safe), unname(vector_weights(dds_differ)))
+```
+
+These are the weights of the contrast vector again. For other proportions, such as a population with 75% of c1, use the **same** weights in both groups. The author of the model matrix tutorial [gives a similar warning](https://github.com/tavareshugo/tutorial_DESeq2_contrasts) for some unbalanced designs.
+
+## Which average should you use?
+
+| Your question | What to use |
+|---|---|
+| Is there a sex effect, with each genotype counting equally? | Average of the genotypes: 0.5 on the interaction (1 / number of genotypes if there are more than two) |
+| What is the sex effect in a population with this mix of genotypes? | Weighted by count, with the **same** proportions in both groups |
+| What is the sex effect in one genotype? | 0 (reference genotype) or 1 (other genotype) |
+| Does the sex effect depend on the genotype? | The interaction coefficient alone |
+
+**The average of the genotypes is the best default.** The number of samples usually comes from practical reasons, such as germination or RNA quality, so the question should not change when a sample is lost. It is also the default of the [emmeans package](https://cran.r-project.org/web/packages/emmeans/vignettes/messy-data.html), which calls the two options "equal" and "proportional" weights.
+
+If the interaction is strong for a gene, report the effect in each genotype. The average of +2 and -2 is 0, and it describes neither.
+
+## Is the batch effect the same in both genotypes?
+
+[Guide 1](1_batch_correction.html) corrected XX and XY separately, because their batch effects differ. The same question applies to genotypes. The design already holds the answer: `Batchb.Genotypec2` is the difference between the batch effects of c2 and c1.
+
+```{r batch_test}
+batch_genotype <- results(dds, name = "Batchb.Genotypec2", independentFiltering = FALSE)
+batch_sex      <- results(dds, name = "Batchb.Sexxy",      independentFiltering = FALSE)
+
+c(differs_by_genotype = sum(batch_genotype$padj < 0.1, na.rm = TRUE),
+  differs_by_sex      = sum(batch_sex$padj      < 0.1, na.rm = TRUE))
+```
+
+With more than two genotypes, a likelihood ratio test looks at all of them at once:
+
+```{r lrt, message=FALSE}
+without <- ~ Day + Batch + Genotype + Sex + Sex:Batch + Sex:Day + Treatment +
+  Genotype:Sex + Genotype:Day + Genotype:Treatment
+dds_lrt <- DESeq(dds, test = "LRT", reduced = without, quiet = TRUE)
+sum(results(dds_lrt, independentFiltering = FALSE)$padj < 0.1, na.rm = TRUE)
+```
+
+No gene is detected. Would the test find a problem if there was one? To check, let's create one: for 100 random genes, the counts of c2 in batch B are multiplied or divided by 3.
+
+```{r altered}
+set.seed(1)
+altered <- sample(rownames(counts), 100)
+fold    <- rep(c(3, 1/3), each = 50)
+c2_in_b <- coldata$Genotype == "c2" & coldata$Batch == "b"
+
+counts_altered <- counts
+counts_altered[altered, c2_in_b] <- round(counts_altered[altered, c2_in_b] * fold)
+storage.mode(counts_altered) <- "integer"
+
+dds_altered <- fit(counts_altered, coldata, design_genotype)
+batch_genotype_altered <- results(dds_altered, name = "Batchb.Genotypec2", independentFiltering = FALSE)
+```
+
+```{r batch_plot, class.source="fold-hide", fig.width=9, fig.height=5.2}
+batch_by_genotype <- function(dds, test, panel) data.frame(panel = panel,
+  c1 = call_contrast(dds, contrast_vector(dds, c(Batch_b_vs_a = 1, Batchb.Sexxy = 0.5)))$log2FoldChange,
+  c2 = call_contrast(dds, contrast_vector(dds, c(Batch_b_vs_a = 1, Batchb.Sexxy = 0.5, Batchb.Genotypec2 = 1)))$log2FoldChange,
+  differs = !is.na(test$padj) & test$padj < 0.1)
+b <- rbind(batch_by_genotype(dds, batch_genotype, "Original data"),
+           batch_by_genotype(dds_altered, batch_genotype_altered, "100 genes altered"))
+b$panel <- factor(b$panel, unique(b$panel))
+limits <- range(b$c1, b$c2)
+key <- c("Not detected", "Differs between genotypes (padj < 0.1)")
+
+ggplot(b[order(b$differs), ], aes(c1, c2, colour = differs, shape = differs)) +
+  geom_abline(linetype = 2, colour = "grey40") +
+  geom_point(size = 1.7, alpha = 0.7) +
+  facet_wrap(~ panel) +
+  scale_colour_manual(values = c("grey65", "black"), labels = key) +
+  scale_shape_manual(values = c(16, 17), labels = key) +
+  coord_equal(xlim = limits, ylim = limits) +
+  labs(title = "Batch effect of each gene (dashed line: identical in both genotypes)",
+       x = "Batch effect in c1 (log2 fold change, B vs A)", y = "Batch effect in c2 (log2 fold change, B vs A)")
+```
+
+```{r batch_values, echo=FALSE}
+found <- !is.na(batch_genotype_altered$padj) & batch_genotype_altered$padj < 0.1
+is_altered <- rownames(counts) %in% altered
+half_width <- 1.96 * median(batch_genotype$lfcSE, na.rm = TRUE)
+```
+
+In the original data, genes follow the line. In the altered data, `r sum(found & is_altered)` of the 100 altered genes are detected, with `r sum(found & !is_altered)` of the 900 others. Look at the size of the difference as well as the p value.
+
+**"Not detected" does not mean "identical".** For a typical gene, the 95% confidence interval of this difference is about ±`r fmt(half_width, 1)` log2, so only large differences can be seen with 48 samples.
+
+## How large is each part of the batch effect?
+
+The test counts genes, but it does not say how much each part matters. The distances of guide 1 give a size, but they mix all the parts together and include noise. We can do better by splitting the batch effect into three parts, on the same scale:
+
+1. the **average** batch effect, over both sexes and both genotypes;
+2. how far each **sex** is from this average: half of the Batch × Sex interaction;
+3. how far each **genotype** is from this average: half of the Batch × Genotype interaction.
+
+The batch effect of any group is the sum of the three. Here it is for G164:
+
+```{r parts}
+parts <- list("Average batch effect" = c(Batch_b_vs_a = 1, Batchb.Sexxy = 0.5, Batchb.Genotypec2 = 0.5),
+              "Batch × Sex"          = c(Batchb.Sexxy = 0.5),
+              "Batch × Genotype"     = c(Batchb.Genotypec2 = 0.5))
+```
+
+```{r tree, class.source="fold-hide", fig.width=8, fig.height=4.4}
+p <- sapply(parts, function(w) estimate(dds, contrast_vector(dds, w))$lfc)
+by_sex <- p[[1]] + c(-1, 1) * p[[2]]
+nodes <- rbind(
+  data.frame(x = 1, y = p[[1]], label = "All samples"),
+  data.frame(x = 2, y = by_sex, label = c("XX", "XY")),
+  data.frame(x = 3, y = rep(by_sex, each = 2) + c(-1, 1) * p[[3]], label = c("XX, c1", "XX, c2", "XY, c1", "XY, c2")))
+links <- data.frame(x = c(1, 1, 2, 2, 2, 2), xend = c(2, 2, 3, 3, 3, 3),
+                    y = c(p[[1]], p[[1]], rep(by_sex, each = 2)), yend = nodes$y[-1])
+nodes$colour <- c("black", sex_colours[c("XX", "XY", "XX", "XX", "XY", "XY")])
+
+ggplot(nodes, aes(x, y)) +
+  geom_hline(yintercept = 0, colour = "grey50", linetype = 2) +
+  geom_segment(data = links, aes(xend = xend, yend = yend), colour = "grey50") +
+  geom_point(aes(colour = I(colour)), size = 3.6) +
+  geom_text(aes(label = paste0(label, ": ", fmt(y))), hjust = c(1, 0.5, 0.5, 0, 0, 0, 0), size = 3.8,
+            nudge_x = c(-0.06, 0, 0, rep(0.06, 4)), nudge_y = c(0, -0.25, 0.25, 0, 0, 0, 0)) +
+  scale_x_continuous(breaks = 1:3, limits = c(0.45, 3.6), labels = c("Average batch effect", "+ Batch × Sex", "+ Batch × Genotype")) +
+  labs(title = "G164: the batch effect of each group, one part at a time", x = NULL,
+       y = "Batch effect\n(log2 fold change, B vs A)")
+```
+
+For this gene, the sexes react in opposite directions, and genotype matters much less.
+
+To summarize each part over all genes, we take the typical size (RMS), and remove the share that comes from noise. DESeq2 gives a standard error (SE) for each value, which is the size expected from chance alone:
+
+**size = √( mean(LFC²) − mean(SE²) )**
+
+```{r size_function}
+effect_size <- function(lfc, se) sqrt(max(0, mean(lfc^2) - mean(se^2)))
+
+batch_sizes <- function(dds, n_boot = 1000) {
+  out <- do.call(rbind, lapply(names(parts), function(p) {
+    r <- results(dds, contrast = contrast_vector(dds, parts[[p]]))
+    r <- r[!is.na(r$log2FoldChange), ]
+    # 95% interval: resample the genes
+    boot <- replicate(n_boot, {
+      i <- sample(nrow(r), replace = TRUE)
+      effect_size(r$log2FoldChange[i], r$lfcSE[i])
+    })
+    data.frame(part = p, with_noise = sqrt(mean(r$log2FoldChange^2)), noise = sqrt(mean(r$lfcSE^2)),
+               size = effect_size(r$log2FoldChange, r$lfcSE),
+               low = quantile(boot, 0.025, names = FALSE), high = quantile(boot, 0.975, names = FALSE))
+  }))
+  out$share <- 100 * out$size^2 / sum(out$size^2)   # squared sizes add up to the total
+  out
+}
+
+set.seed(1)
+sizes         <- batch_sizes(dds)
+set.seed(1)
+sizes_altered <- batch_sizes(dds_altered)
+```
+
+```{r size_plot, class.source="fold-hide", fig.width=9.5, fig.height=3.8}
+both <- rbind(cbind(panel = "Original data", sizes), cbind(panel = "100 genes altered", sizes_altered))
+both$panel <- factor(both$panel, unique(both$panel))
+both$part  <- factor(both$part, rev(names(parts)))
+key <- c("With noise", "Noise removed (bar: 95% interval)")
+
+ggplot(both, aes(y = part)) +
+  geom_errorbar(aes(xmin = low, xmax = high), width = 0.15, orientation = "y") +
+  geom_point(aes(x = with_noise, shape = key[1]), size = 3, colour = "grey45") +
+  geom_point(aes(x = size, shape = key[2]), size = 3) +
+  geom_text(aes(x = size, label = paste0(round(share), "%")), vjust = -1.1, size = 3.8) +
+  facet_wrap(~ panel) +
+  scale_shape_manual(values = setNames(c(1, 16), key)) +
+  scale_x_continuous(limits = c(0, NA), expand = expansion(c(0, 0.05))) +
+  labs(title = "Size of each part of the batch effect (percent: share of the total)",
+       x = "Typical size over all genes (log2 fold change)", y = NULL) +
+  theme(panel.grid.major.y = element_blank())
+```
+
+```{r size_values, echo=FALSE}
+z <- function(i, col = "size", d = 2, tab = sizes) fmt(tab[[col]][i], d)
+left <- function(tab, k) sqrt(sum(tab$size[k]^2))
+```
+
+In the original data:
+
+- The **average batch effect** is the largest part: `r z(1)` on the log2 scale, a typical change of `r fmt(100 * (2^sizes$size[1] - 1), 0)`%. It is `r z(1, "share", 0)`% of the total.
+- The **interaction with sex** is about half that size: `r z(2)`, or `r z(2, "share", 0)`% of the total.
+- The **interaction with genotype** is small: `r z(3)`, or `r z(3, "share", 0)`% of the total. It would look much larger with noise included (`r z(3, "with_noise")`).
+
+In the altered data, the genotype part grows to `r z(3, "share", 0, sizes_altered)`% of the total. Because the simulated values are known, we can also compare the sizes with the truth:
+
+```{r truth}
+truth <- read.csv("../data/fold_changes.csv", row.names = 1, check.names = FALSE)
+rms <- function(x) sqrt(mean(x^2))
+true_sizes <- c(rms(truth[["Batchb"]] + 0.5 * truth[["Batchb:Sexxy"]] + 0.5 * truth[["Batchb:Genotypec2"]]),
+                rms(0.5 * truth[["Batchb:Sexxy"]]),
+                rms(0.5 * truth[["Batchb:Genotypec2"]]))
+```
+
+```{r truth_table, echo=FALSE}
+knitr::kable(data.frame(sizes$part, sizes$with_noise, sizes$size, true_sizes), digits = 2,
+             col.names = c("Part of the batch effect", "With noise", "Noise removed", "Simulated truth"))
+```
+
+These sizes also tell what each correction would leave behind, if it removed its own part perfectly:
+
+```{r left, echo=FALSE}
+knitr::kable(data.frame(
+  c("None", "Batch", "Batch, by sex", "Batch, by sex and genotype"),
+  c(left(sizes, 1:3), left(sizes, 2:3), left(sizes, 3), 0),
+  c(left(sizes_altered, 1:3), left(sizes_altered, 2:3), left(sizes_altered, 3), 0)),
+  digits = 2, col.names = c("Correction", "Batch effect left, original data", "Batch effect left, altered data"))
+```
+
+For the original data, correcting by sex is worth it, and adding genotype would remove very little more. For the altered data, genotype cannot be ignored.
+
+These sizes are averages: a few strongly affected genes can hide behind a small value. Look at the test and the size together.
+
+## If the batch effect depends on genotype
+
+`MultiBatch()` reads the interactions with batch from the design. A design with both `Sex:Batch` and `Genotype:Batch` is therefore corrected by sex and genotype, with no other change:
+
+```{r correct_both}
+# by sex: only Sex:Batch is in the design
+design_sex <- ~ Day + Batch + Genotype + Sex + Sex:Batch + Sex:Day + Treatment
+dds_by_sex <- fit(counts_altered, coldata, design_sex)
+by_sex_only <- MultiBatch(dds_by_sex, "Batch")
+
+# by sex and genotype: Sex:Batch and Genotype:Batch are in the design
+by_both <- MultiBatch(dds_altered, "Batch")
+```
+
+```{r correct_plot, class.source="fold-hide", fig.width=9, fig.height=4.6}
+# difference between batches at day 0, for each gene and genotype (average of the two sexes)
+gap <- function(m, g) {
+  l <- log2(m + 0.5)
+  one <- function(s) {
+    i <- coldata$Day == "0" & coldata$Genotype == g & coldata$Sex == s
+    rowMeans(l[, i & coldata$Batch == "b"]) - rowMeans(l[, i & coldata$Batch == "a"])
+  }
+  ((one("xx") + one("xy")) / 2)[altered[1:50]]   # the genes multiplied by 3
+}
+steps <- list("Before correction" = counts(dds_by_sex, normalized = TRUE), "Corrected by sex" = by_sex_only$adjusted_counts,
+              "Corrected by sex\nand genotype" = by_both$adjusted_counts)
+gaps <- do.call(rbind, lapply(names(steps), function(s) do.call(rbind, lapply(c("c1", "c2"), function(g)
+  data.frame(step = s, Genotype = g, gap = gap(steps[[s]], g))))))
+gaps$step <- factor(gaps$step, names(steps))
+gaps$x <- as.numeric(gaps$step) + ifelse(gaps$Genotype == "c1", -0.2, 0.2)
+medians <- aggregate(gap ~ step + Genotype + x, gaps, median)
+
+ggplot(gaps, aes(x, gap)) +
+  geom_hline(yintercept = 0, colour = "grey50", linetype = 2) +
+  geom_point(aes(colour = Genotype, shape = Genotype), size = 1.7, alpha = 0.5,
+             position = position_jitter(width = 0.09, height = 0, seed = 1)) +
+  geom_segment(data = medians, aes(x = x - 0.15, xend = x + 0.15, yend = gap), linewidth = 1) +
+  geom_label(data = medians, aes(x = x + ifelse(Genotype == "c1", -0.17, 0.17), label = fmt(gap),
+                                 hjust = ifelse(Genotype == "c1", 1, 0)), size = 3.7,
+             fill = "white", linewidth = 0, label.padding = unit(1.5, "pt")) +
+  scale_colour_manual(values = genotype_colours) + scale_shape_manual(values = c(c1 = 16, c2 = 17)) +
+  scale_x_continuous(breaks = 1:3, labels = levels(gaps$step), limits = c(0.45, 3.55)) +
+  labs(title = "Batch effect left at day 0, for the 50 genes multiplied by 3 in c2, batch B",
+       x = NULL, y = "Difference between batches\n(log2, B vs A)")
+```
+
+*Each point is a gene. Bars and numbers are medians.*
+
+A correction by sex uses the same batch effect for both genotypes, so c1 is corrected too much and c2 not enough. With both interactions in the design, both genotypes are centered close to 0.
+
+Add an interaction only when the checks above show a need for it. Each one makes the correction noisier.
+
+::: {.note}
+**Do not run DESeq2 again on the corrected counts.** All contrasts and p values of this guide come from the original counts.
+:::
+
+## Key points
+
+- With an interaction in the design, the main coefficients describe the **reference genotype** only.
+- With a contrast vector, you choose the weights: 0.5 on the interaction is the **average of the genotypes**. A simple model matrix average is **weighted by sample count**.
+- If the groups that you compare have different proportions of genotypes, the simple model matrix average **mixes the genotype effect into your contrast**. Average within genotypes first.
+- Before correcting, test Batch × Genotype, and compare the **size** of each part of the batch effect. If genotype matters, add `Genotype:Batch` to the design.
+
+## Session information
+
+```{r session}
+sessionInfo()
+```

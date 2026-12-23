@@ -1,0 +1,266 @@
+---
+title: "Example data: how it was simulated"
+author: "Julien Roy"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r child="_guides.md"}
+```
+
+This page creates the example dataset used in the article and in the guides: **1,000 genes and 48 samples** of a dioecious plant. Knitting it writes `counts.csv`, `coldata.csv` and `fold_changes.csv` to the `data/` folder, with the same values as the published files.
+
+Because the data are simulated, the true effect of every factor is known. The last section uses this to check the model.
+
+```{r setup, message=FALSE, warning=FALSE}
+library(DESeq2)
+source("../R/plot_style.R")
+```
+
+## The experiment
+
+Female (XX) and male (XY) plants were grown in two batches. All plants are untreated controls at day 0. Between day 0 and day 1, the photoperiod changes to induce flowering, and one sex is treated in each batch.
+
+```{r design, echo=FALSE, fig.width=7, fig.height=3.6}
+plot_design()
+```
+
+*Each box holds 6 samples: 3 replicates of each of the 2 genotypes (c1 and c2). At day 1, treated and control plants of the same sex are always in different batches. The day 0 controls, present in both batches, are what makes the batch effect measurable.*
+
+```{r coldata}
+colData <- expand.grid(Genotype = c("c1", "c2"),
+                       Sex = c("xx", "xy"),
+                       Day = c("0", "1"),
+                       Batch = c("a", "b"))
+
+# Treatment: XY plants in batch A, XX plants in batch B, at day 1
+colData$Treatment <- "ctrl"
+colData$Treatment[colData$Day == "1" & colData$Sex == "xy" & colData$Batch == "a"] <- "treat1"
+colData$Treatment[colData$Day == "1" & colData$Sex == "xx" & colData$Batch == "b"] <- "treat2"
+
+# Three replicates of each group
+colData <- colData[rep(1:nrow(colData), each = 3), ]
+rownames(colData) <- NULL
+
+colData$SampleID <- paste0("Sample", 1:nrow(colData))
+colData <- colData[, c("SampleID", "Genotype", "Sex", "Day", "Batch", "Treatment")]
+colData$Treatment <- as.factor(colData$Treatment)
+
+head(colData)
+```
+
+## Step 1: a baseline for each gene
+
+Each gene starts from a random expression level. Most genes are moderately expressed, and a long tail is highly expressed, as in real data.
+
+```{r baseline}
+set.seed(200)
+
+n_genes   <- 1000
+n_samples <- nrow(colData)
+baseline  <- 100
+sd        <- 20
+
+row_baselines <- rnorm(n_genes, mean = baseline, sd = sd)
+half_normal   <- abs(rnorm(n_genes, mean = 0, sd = 2.5))   # adds the long tail
+row_baselines <- (row_baselines * (1 + half_normal))
+```
+
+```{r baseline_plot, class.source="fold-hide", fig.width=7, fig.height=3.4}
+ggplot(data.frame(count = row_baselines), aes(count)) +
+  geom_histogram(bins = 50, fill = "grey60", colour = "white", boundary = 0) +
+  scale_x_continuous(expand = expansion(c(0.01, 0.06))) +
+  scale_y_continuous(expand = expansion(c(0, 0.05))) +
+  labs(title = "Baseline expression of the 1,000 genes", x = "Baseline count", y = "Number of genes")
+```
+
+## Step 2: a fold change for each effect
+
+Every gene receives its own random log2 fold change for each term of the design. Six small interactions are added as noise: the guides' main model leaves them out on purpose, as would happen in a real analysis.
+
+```{r fold_changes}
+set.seed(200)
+
+design_matrix <- model.matrix(~ Treatment + Day + Batch + Sex + Genotype + Sex:Batch + Sex:Day +
+                                Genotype:Treatment + Genotype:Day + Genotype:Batch + Genotype:Sex +
+                                Day:Batch, data = colData)
+n_factors <- ncol(design_matrix)
+
+fold_changes <- matrix(rnorm((n_factors+3) * n_genes, mean = 0, sd = 0.6), nrow = n_factors + 3, ncol = n_genes)
+
+# rows 16 and 17: how different the two sexes are, between 0 (same effect) and 1
+fold_changes[16, ] <- (ifelse((x <- rnorm(ncol(fold_changes), mean = 0.05, sd = 0.1)) < 0, x + 1, x))
+fold_changes[17, ] <- (ifelse((x <- rnorm(ncol(fold_changes), mean = 0.05, sd = 0.1)) < 0, x + 1, x))
+
+# Size of the main effects
+fold_changes[1, ] <- fold_changes[1, ] * 0      # intercept
+fold_changes[2, ] <- fold_changes[2, ] * 0.9    # treat1
+fold_changes[3, ] <- fold_changes[3, ] * 0.9    # treat2
+fold_changes[4, ] <- fold_changes[4, ] * 1      # day
+fold_changes[5, ] <- fold_changes[5, ] * 1      # batch
+fold_changes[6, ] <- fold_changes[6, ] * 1      # sex
+fold_changes[7, ] <- fold_changes[7, ] * 0.75   # genotype
+
+# Interactions with sex. The main effect already applies to both sexes, so the interaction
+# is a difference from it. Otherwise, the effects would be larger in males.
+fold_changes[8, ] <- 1.1*(fold_changes[16, ]*(fold_changes[8, ]-fold_changes[5, ]))   # batch:sex
+fold_changes[9, ] <- 1*(fold_changes[17, ]*(fold_changes[9, ]-fold_changes[4, ]))     # day:sex
+
+# Small interactions, added as noise
+fold_changes[10, ] <- fold_changes[10, ] * 0.25   # treat1:c2
+fold_changes[11, ] <- fold_changes[11, ] * 0.25   # treat2:c2
+fold_changes[12, ] <- fold_changes[12, ] * 0.25   # day1:c2
+fold_changes[13, ] <- fold_changes[13, ] * 0.25   # batchb:c2
+fold_changes[14, ] <- fold_changes[14, ] * 0.25   # sexxy:c2
+fold_changes[15, ] <- fold_changes[15, ] * 0.25   # day1:batchb
+
+fold_changes <- fold_changes[1:15, ]
+
+# One row per gene, one column per term
+true_lfc <- t(fold_changes)
+dimnames(true_lfc) <- list(paste0("G", 1:n_genes), colnames(design_matrix))
+```
+
+```{r effect_sizes, class.source="fold-hide", fig.width=7, fig.height=4.6}
+term_names <- c(Treatmenttreat1 = "Treatment 1 (XY)", Treatmenttreat2 = "Treatment 2 (XX)", Day1 = "Day",
+  Batchb = "Batch", Sexxy = "Sex", Genotypec2 = "Genotype", "Batchb:Sexxy" = "Batch × Sex",
+  "Day1:Sexxy" = "Day × Sex", "Treatmenttreat1:Genotypec2" = "Treatment 1 × Genotype",
+  "Treatmenttreat2:Genotypec2" = "Treatment 2 × Genotype", "Day1:Genotypec2" = "Day × Genotype",
+  "Batchb:Genotypec2" = "Batch × Genotype", "Sexxy:Genotypec2" = "Sex × Genotype", "Day1:Batchb" = "Day × Batch")
+stopifnot(all(names(term_names) %in% colnames(true_lfc)))
+sizes <- data.frame(term = term_names, size = apply(true_lfc[, names(term_names)], 2, sd),
+                    noise = seq_along(term_names) > 8)
+sizes$term <- factor(sizes$term, levels = sizes$term[order(sizes$size)])
+
+ggplot(sizes, aes(size, term, colour = noise)) +
+  geom_segment(aes(x = 0, xend = size, yend = term), linewidth = 0.6) +
+  geom_point(size = 3) +
+  scale_colour_manual(values = c("black", "grey60"),
+                      labels = c("In the guides' main model", "Small effect, left out of the model")) +
+  scale_x_continuous(expand = expansion(c(0, 0.05))) +
+  labs(title = "Size of each simulated effect", y = NULL,
+       x = "Standard deviation of the true log2 fold changes") +
+  theme(panel.grid.major.y = element_blank())
+```
+
+The Batch × Sex effect is strong in a minority of genes only: half of the genes have a value below `r fmt(median(abs(true_lfc[, "Batchb:Sexxy"])))`. This is why the guides choose their example genes with care.
+
+## Step 3: apply the effects
+
+```{r gene_counts}
+set.seed(200)
+
+# The baseline, repeated for every sample, with a small random variation
+gene_expression <- matrix(rep(row_baselines, each = n_samples), nrow = n_genes, ncol = n_samples, byrow = TRUE)
+variation <- matrix(runif(n = nrow(gene_expression) * ncol(gene_expression), min = -0.25, max = 0.25),
+                    nrow = nrow(gene_expression), ncol = ncol(gene_expression))
+gene_expression <- (gene_expression * exp(variation))
+rownames(gene_expression) <- paste0("G", 1:n_genes)
+
+# Multiply each sample by the fold changes of the groups it belongs to
+for (i in 1:nrow(colData)) {
+  design_vector     <- as.numeric(design_matrix[rownames(colData)[i], ])
+  gene_fold_effects <- colSums(sweep(fold_changes, 1, design_vector, "*"))
+  gene_expression[, i] <- gene_expression[, i] * 2^(gene_fold_effects)
+}
+```
+
+## Step 4: add noise between replicates
+
+```{r noise, warning=FALSE}
+set.seed(100)
+
+# Relatively more noise for genes with low counts
+random_factors <- matrix(rnorm(length(gene_expression), mean = 0, sd = 10/gene_expression + 0.01),
+                         nrow = nrow(gene_expression), ncol = ncol(gene_expression))
+
+# The same amount of noise for every gene
+random_factors_2 <- matrix(rnorm(n = nrow(gene_expression) * ncol(gene_expression), mean = 0, sd = 0.3),
+                           nrow = nrow(gene_expression), ncol = ncol(gene_expression))
+
+gene_expression <- (gene_expression * exp(random_factors_2))
+gene_expression <- (gene_expression * exp(random_factors))
+gene_expression[gene_expression < 0] <- 0
+gene_expression <- round(gene_expression)
+```
+
+```{r counts_plot, class.source="fold-hide", fig.width=7, fig.height=3.4}
+values <- as.vector(gene_expression)
+ggplot(data.frame(count = values[values > 0]), aes(count)) +
+  geom_histogram(bins = 50, fill = "grey60", colour = "white") +
+  scale_x_log10(labels = function(x) format(x, big.mark = ",", scientific = FALSE, trim = TRUE)) +
+  scale_y_continuous(expand = expansion(c(0, 0.05))) +
+  labs(title = "Final counts, all genes and samples", x = "Count (log scale)", y = "Number of values")
+```
+
+`r if (any(values == 0)) paste0(sum(values == 0), " of the ", format(length(values), big.mark = ","), " values are 0 and do not appear on the log scale.") else "No value is 0."`
+
+## Save the files
+
+```{r save}
+write.csv(colData, file = "../data/coldata.csv", row.names = FALSE, quote = FALSE)
+
+counts_out <- gene_expression
+colnames(counts_out) <- 1:n_samples   # columns 1 to 48 are Sample1 to Sample48
+write.csv(counts_out, file = "../data/counts.csv", quote = FALSE)
+
+write.csv(round(true_lfc, 6), file = "../data/fold_changes.csv", quote = FALSE)
+```
+
+## Does the model recover the truth?
+
+We fit two models: one with a single batch effect, and one with a batch effect for each sex. We then compare their estimates with the simulated values.
+
+```{r truth, message=FALSE}
+fit <- function(design) DESeq(DESeqDataSetFromMatrix(gene_expression, colData, design), quiet = TRUE)
+
+dds_single <- fit(~ Day + Batch + Genotype + Sex + Sex:Day + Treatment)
+dds_double <- fit(~ Day + Batch + Genotype + Sex + Sex:Batch + Sex:Day + Treatment)
+
+lfc <- function(dds, ...) results(dds, ...)$log2FoldChange
+
+# True batch effect at day 0, average of the two genotypes
+true_xx <- true_lfc[, "Batchb"] + 0.5 * true_lfc[, "Batchb:Genotypec2"]
+true_xy <- true_xx + true_lfc[, "Batchb:Sexxy"]
+
+single <- lfc(dds_single, name = "Batch_b_vs_a")
+estimates <- rbind(
+  data.frame(model = "Single batch effect",      sex = "XX", truth = true_xx, estimate = single),
+  data.frame(model = "Single batch effect",      sex = "XY", truth = true_xy, estimate = single),
+  data.frame(model = "Batch effect in each sex", sex = "XX", truth = true_xx,
+             estimate = lfc(dds_double, name = "Batch_b_vs_a")),
+  data.frame(model = "Batch effect in each sex", sex = "XY", truth = true_xy,
+             estimate = lfc(dds_double, contrast = list(c("Batch_b_vs_a", "Batchb.Sexxy")))))
+estimates$model <- factor(estimates$model, unique(estimates$model))
+```
+
+```{r truth_plot, class.source="fold-hide", fig.width=7.5, fig.height=7.6}
+r <- do.call(rbind, lapply(split(estimates, ~ model + sex), function(d)
+  data.frame(d[1, c("model", "sex")], r = cor(d$truth, d$estimate))))
+limits <- range(estimates$truth, estimates$estimate)
+
+ggplot(estimates, aes(truth, estimate)) +
+  geom_abline(linetype = 2, colour = "grey40") +
+  geom_point(aes(colour = sex, shape = sex), alpha = 0.35, size = 1.5) +
+  geom_text(data = r, aes(x = limits[1], y = limits[2], label = paste("r =", fmt(r))), hjust = 0, size = 4) +
+  facet_grid(sex ~ model) +
+  scale_colour_manual(values = sex_colours, guide = "none") +
+  scale_shape_manual(values = c(XX = 16, XY = 17), guide = "none") +
+  coord_equal(xlim = limits, ylim = limits) +
+  labs(title = "Batch effect of the 1,000 genes: estimated against true (dashed line: identical)",
+       x = "True log2 fold change, batch B vs A", y = "Estimated log2 fold change")
+```
+
+The model with a batch effect in each sex is closer to the truth in both sexes. The points that lie far from the line with a single batch effect are the genes whose batch effect differs between sexes.
+
+## What this dataset can and cannot show
+
+- **It shows how the method works.** It is not a benchmark of error rates: every gene is affected by every factor, so there are no true negatives to count.
+- **It is cleaner than real data.** There are almost no genes with low counts, and all samples have a similar sequencing depth.
+- **The batch effect is assumed to be the same on both days.** A small Day × Batch effect was simulated. The design cannot tell it apart from the treatments, so it ends up in the treatment effects, as it would in a real experiment.
+
+## Session information
+
+```{r session}
+sessionInfo()
+```

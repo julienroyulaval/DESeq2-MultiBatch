@@ -1,346 +1,222 @@
 # DESeq2-MultiBatch
-Batch Correction for Multi-Factorial RNA-seq Experiments
 
-# Context
+Batch correction for multi-factorial RNA-seq experiments, from a model you have already fitted with DESeq2.
 
-Here, you will find the main steps to reproduce the correction method implemented in "DESeq2-MultiBatch: Batch Correction for Multi-Factorial RNA-seq Experiments".
+DESeq2 handles batch inside its model, so differential expression needs no corrected counts. PCA, heatmaps, clustering, boxplots and network analyses do need them. `MultiBatch()` produces that matrix from the fitted model, including when the batch effect differs between biological groups, such as males and females.
 
-If used in research, please cite:
+> **Intended use.** Corrected counts are for visualization and other downstream analysis. Run every differential expression test on the original counts, with batch in the design. Do not rerun DESeq2 on corrected counts: see [why](#why-not-test-corrected-counts).
 
-Roy, J., Monthony, A. S., Torkamaneh, D. (2025). DESeq2-MultiBatch: Batch Correction for Multi-Factorial RNA-seq Experiments. https://doi.org/10.1101/2025.04.20.649392
+![PCA of the day 0 samples before correction, after single correction and after double correction](figures/multibatch_pca.png)
 
-For detailed steps and comparisons with other batch correction tools, please refer to the [HTML file provided](https://julienroyulaval.github.io/DESeq2-MultiBatch/docs/JR_data_method_v9_15-01-2026.html) in the docs folder of this repository.
+*Day 0 samples of the example dataset. Before correction, samples separate by batch (filled or open symbols). A single correction leaves a gap in each sex, because the batch effect differs between sexes. The double correction removes it. The two groups that remain within each sex are the two genotypes.*
 
-It also explains methods of contrast calling to extract meaningful results in DESeq2 using various designs applied to the experiment outlined below, with examples and figures.
-Readers will also find various ressources to better understand design matrices and apply DESeq2 to their data at the end of the HTML.
+**Contents:** [Quick start](#quick-start) · [How it works](#how-it-works) · [Your own design](#your-own-design) · [Arguments and output](#arguments-and-output) · [Limits](#limits) · [Other tools](#other-tools) · [Example data](#example-data) · [Files](#files) · [Citation](#citation)
 
-For more information about DESeq2 and the standard RNA-seq analysis steps, refer to:
+**Guides**, with the code and its results on one page:
 
-- [Analyzing RNA-seq data with DESeq2](https://bioconductor.org/packages/release/bioc/vignettes/DESeq2/inst/doc/DESeq2.html) (Love & al., 2025)
+1. [Correct a batch effect and check the result](https://julienroyulaval.github.io/DESeq2-MultiBatch/docs/1_batch_correction.html)
+2. [Ask questions with contrasts](https://julienroyulaval.github.io/DESeq2-MultiBatch/docs/2_contrasts.html)
+3. [Complex designs: genotypes, unbalanced groups, size of the batch effect](https://julienroyulaval.github.io/DESeq2-MultiBatch/docs/3_complex_design.html)
+4. [How the example data were made](https://julienroyulaval.github.io/DESeq2-MultiBatch/docs/data_creation.html)
 
-- [RNA-seq workflow: gene-level exploratory analysis and differential expression](https://bioconductor.org/packages/release/workflows/vignettes/rnaseqGene/inst/doc/rnaseqGene.html) (Love & al., 2019)
+## Quick start
 
-## Experimental design
-
-The simulated dataset used in this study consists of 1,000 genes across 48 samples. The dataset is designed to be computationally efficient, with confirmed scalability to larger real-life datasets.
-
-An HTML with the steps for creating the data is available [here](https://julienroyulaval.github.io/DESeq2-MultiBatch/docs/JR_data_creation_html_08-09-2025.html), which can be found in the docs folder. It can be used to change the experimental design and factors.
-
-The experimental design involves two batches, modeling gene expression in dioecious plants (e.g., XX/XY system) undergoing sex-specific treatments at two distinct time points: Day 0 (vegetative) and Day 1 (early flowering). Due to sex-specific treatments to alter flower sex, male and female plants were separated across batches:
-
-Batch A: Female controls (n=6) and treated males (n=6)
-
-Batch B: Male controls (n=6) and treated females (n=6)
-
-The treatments were applied following Day 0 measurements but before Day 1 measurements, allowing Day 0 data to serve as a baseline for controlling batch effects. Samples were collected across two genotypes, with three biological replicates per combination of sex, treatment, genotype, and time point.
-
-# Single and double batch correction
-
-## Load data
+Install DESeq2 once:
 
 ```
-# load metadata
-coldata <- read.csv(file = "coldata.csv")
-coldata[,2:6] <- lapply(coldata[,2:6], as.factor)
-
-# load counts
-counts <- read.csv(file = "counts.csv", row.names = 1)
+install.packages("BiocManager")
+BiocManager::install("DESeq2")
 ```
-Samples are rows in the ColData, with factors as columns. In the count file, rows are genes with samples as columns.
 
-## Run DESeq2
+Download or clone this repository, set R's working directory to its top folder, then run:
 
-Here, we prepare dds objects and run the analysis
-
-### Single batch design
-
-The first object does not include an interaction factor.
-
-```
+```r
 library(DESeq2)
+source("R/MultiBatch.R")
 
-design_single <- ~ Day + Batch + Genotype + Sex + Sex:Day + Treatment
+# 1. Load the example data
+coldata <- read.csv("data/coldata.csv", row.names = "SampleID", stringsAsFactors = TRUE)
+coldata$Day <- factor(coldata$Day)
+counts <- read.csv("data/counts.csv", row.names = 1, check.names = FALSE)
+colnames(counts) <- rownames(coldata)
 
-dds_single <- DESeqDataSetFromMatrix(countData = counts, colData = coldata, design = design_single)
+# 2. Fit the model, with batch and its interaction with sex
+dds <- DESeqDataSetFromMatrix(counts, coldata,
+  design = ~ Day + Batch + Genotype + Sex + Sex:Batch + Sex:Day + Treatment)
+dds <- DESeq(dds)
 
-dds_single <- DESeq(dds_single)
+# 3. Test on this original model
+treatment_xy <- results(dds, name = "Treatment_treat1_vs_ctrl")
+
+# 4. Correct the counts, for plots
+adj <- MultiBatch(dds, batch_factor = "Batch", interact_factor = "Sex")
+corrected <- adj$adjusted_counts
+
+# 5. PCA of the corrected counts
+vsd <- vst(DESeqDataSetFromMatrix(corrected, coldata, design = ~ 1))
+plotPCA(vsd, intgroup = c("Sex", "Batch"))
 ```
 
-### Double batch design (interaction with sex)
+For a single correction, leave `Sex:Batch` out of the design and `interact_factor` out of the call.
 
-```
-design_double <- ~ Day + Batch + Genotype + Sex + Sex:Batch + Sex:Day + Treatment
+## How it works
 
-dds_double <- DESeqDataSetFromMatrix(countData = counts, colData = coldata, design = design_double)
+The fitted model predicts what each sample would have looked like in every batch, everything else unchanged. `MultiBatch()` moves each sample from the prediction for its own batch to the average over batches.
 
-dds_double <- DESeq(dds_double)
-```
+Example with two batches: if a gene is 4 times higher in batch B than in batch A, A is multiplied by 2 and B is divided by 2. They meet at the midpoint, and neither batch serves as the reference.
 
-## MultiBatch function
+- **Single correction:** one batch effect for all samples (equations 1 and 2 of the article).
+- **Double correction:** a separate batch effect for each level of an interacting factor, here sex (equations 3 to 6).
 
-**MultiBatch**
+Use a double correction only when the data support it, because each extra effect adds noise. Test the interaction first:
 
-Adjust normalized RNA-seq counts by removing batch effects estimated by a DESeq2 model, optionally including a Batch×Interaction term. Works with ≥2 batch levels and ≥2 interaction levels.
-
-
-**Description**
-
-MultiBatch() builds per-gene scaling factors from DESeq2 coefficients and applies them to the count matrix. Two adjustment modes are available:
-
-"center" (default): centers batch effects within each interaction level to the geometric mean across batch levels.
-
-"reference": maps all batches back to the reference batch level used by DESeq2.
-
-If an interaction factor is provided, the function combines the main Batch effects with Batch × Interaction effects for the appropriate interaction level of each sample.
-
-
-**Arguments**
-
-dds: A DESeqDataSet fit with DESeq(). Its design must include the batch factor (and, if used, the interaction term with interact_factor).
-
-batch_factor: column name in colData(dds) giving the batch factor (e.g., "Batch"). Must have ≥2 levels. The first level in levels(colData(dds)[[batch_factor]]) is treated as the reference.
-
-interact_factor: if provided, must be a column in colData(dds) used in the model such that the design includes the interaction with batch. Any number of levels is supported; the first is the reference interaction level.
-
-mode: "center" or "reference". "center" subtracts the per-gene mean batch effect (within each interaction level), then rescales counts by 2^(-centered_effect). "reference" rescales counts by 2^(-effect) so all batches map to the reference batch.
-
-use_normalized: Logical. If TRUE (default), adjusts counts(dds, normalized = TRUE). If FALSE, adjusts raw counts (rarely desired).
-
-round_out: Logical. If TRUE (default), rounds the adjusted matrix to integers.
-
-independentFiltering: Logical passed to DESeq2::results() when extracting coefficients; defaults to FALSE to avoid NA filtering of LFCs.
-
-verbose: Logical. If TRUE, prints progress and notes about detected coefficients and reference levels.
-
-
-**Value**
-
-A list with components:
-
-adjusted_counts: matrix of adjusted counts (integer if round_out = TRUE), same dim/rownames/colnames as the input counts.
-
-scaling_tables: list of matrices (one per interaction level) of per-gene scaling factors, columns ordered by batch levels.
-
-delta_tables: list of matrices (one per interaction level) of per-gene log2 effects before conversion to scaling factors.
-
-batch_levels: character vector of batch levels (reference is first).
-
-interact_levels: character vector of interaction levels (or "(no-int)" if interact_factor = NULL).
-
-reference: list(batch = <ref_batch>, interact = <ref_interact>).
-
-mode: the adjustment mode used.
-
-used_results_names: the resultsNames(dds) captured for reproducibility/debugging
-
-
-**Notes**
-
-The function does not alter other factors beyond removing/centering the Batch (and optionally Batch×Interaction) contributions from the counts matrix used for visualization/PCA/heatmaps. Use the original dds for inference (contrasts, p-values).
-
-```
-MultiBatch <- function(
-    dds,
-    batch_factor,
-    interact_factor = NULL,
-    mode = c("center", "reference"),
-    use_normalized = TRUE,
-    round_out = TRUE,
-    independentFiltering = FALSE,
-    verbose = TRUE
-) {
-  stopifnot(is(dds, "DESeqDataSet"))
-  mode <- match.arg(mode)
-  
-  rnames <- DESeq2::resultsNames(dds)
-  cd <- as.data.frame(SummarizedExperiment::colData(dds))
-  if (!batch_factor %in% names(cd))
-    stop("batch_factor '", batch_factor, "' not found in colData(dds).")
-  if (!is.null(interact_factor) && !interact_factor %in% names(cd))
-    stop("interact_factor '", interact_factor, "' not found in colData(dds).")
-  
-  nc <- DESeq2::counts(dds, normalized = use_normalized)
-  nc <- as.matrix(nc)
-  G <- nrow(nc)
-  
-  bf <- as.factor(cd[[batch_factor]])
-  b_levels <- levels(bf)
-  if (is.null(b_levels) || length(b_levels) < 2)
-    stop("Batch factor must have at least 2 levels.")
-  b_ref <- b_levels[1]
-  
-  if (is.null(interact_factor)) {
-    if (verbose) message("No interact_factor provided; adjusting Batch main effect only.")
-    int_levels <- "(no-int)"
-    i_ref <- "(no-int)"
-    int_vec <- rep("(no-int)", nrow(cd))
-  } else {
-    intf <- as.factor(cd[[interact_factor]])
-    int_levels <- levels(intf)
-    i_ref <- int_levels[1]
-    int_vec <- as.character(intf)
-  }
-  
-  safe_lfc <- function(v) {
-    v[is.na(v)] <- 0
-    as.numeric(v)
-  }
-  
-  get_lfc_by_name <- function(coef_name) {
-    if (!(coef_name %in% rnames)) {
-      if (verbose) message("  (missing coef) ", coef_name)
-      return(rep(0, G))
-    }
-    res <- DESeq2::results(dds, name = coef_name, independentFiltering = independentFiltering)
-    safe_lfc(res$log2FoldChange)
-  }
-
-  batch_coef_name <- function(batch_level) {
-    paste0(batch_factor, "_", batch_level, "_vs_", b_ref)
-  }
-  
-  interaction_coef_name <- function(b_lev, i_lev) {
-    if (is.null(interact_factor) || b_lev == b_ref || i_lev == i_ref) return(NA_character_)
-    candidates <- c(
-      paste0(batch_factor, b_lev, ".", interact_factor, i_lev),
-      paste0(interact_factor, i_lev, ".", batch_factor, b_lev)
-    )
-    hit <- candidates[candidates %in% rnames]
-    if (length(hit) == 0) NA_character_ else hit[1]
-  }
-  
-  if (verbose) message("Collecting main Batch coefficients relative to '", b_ref, "'...")
-  main_batch_LFC <- vector("list", length(b_levels))
-  names(main_batch_LFC) <- b_levels
-  main_batch_LFC[[b_ref]] <- rep(0, G)
-  for (bl in b_levels[b_levels != b_ref]) {
-    nm <- batch_coef_name(bl)
-    if (verbose) message("  ", nm)
-    main_batch_LFC[[bl]] <- get_lfc_by_name(nm)
-  }
-  
-  delta_by_intlevel <- vector("list", length(int_levels))
-  names(delta_by_intlevel) <- int_levels
-  
-  if (is.null(interact_factor)) {
-    M <- do.call(cbind, main_batch_LFC)
-    colnames(M) <- b_levels
-    delta_by_intlevel[[1]] <- M
-  } else {
-    if (verbose) message("Collecting Batch: ", interact_factor, " interaction coefficients...")
-    for (il in int_levels) {
-      # start from main batch effects
-      M <- do.call(cbind, main_batch_LFC)
-      colnames(M) <- b_levels
-      
-      if (il != i_ref) {
-        for (bl in b_levels[b_levels != b_ref]) {
-          nm_int <- interaction_coef_name(bl, il)
-          if (!is.na(nm_int)) {
-            if (verbose) message("  + ", nm_int)
-            M[, bl] <- M[, bl] + get_lfc_by_name(nm_int)
-          } else {
-            if (verbose) message("  (no explicit coef for ", bl, "×", il, ")")
-          }
-        }
-      }
-      delta_by_intlevel[[il]] <- M
-    }
-  }
-
-  if (verbose) message("Computing per-gene scaling factors (mode = '", mode, "').")
-  scale_by_intlevel <- lapply(delta_by_intlevel, function(M) {
-    if (mode == "center") {
-      row_means <- rowMeans(M, na.rm = TRUE)
-      sweep_M <- sweep(M, 1, row_means, FUN = "-")
-      2^(-sweep_M)
-    } else {
-      2^(-M)
-    }
-  })
-
-  if (verbose) message("Applying scaling factors to columns of the count matrix...")
-  out <- nc
-  sample_batches <- as.character(bf)
-  for (j in seq_len(ncol(nc))) {
-    bl <- sample_batches[j]
-    il <- int_vec[j]
-    if (is.null(interact_factor)) il <- "(no-int)"
-    
-    S <- scale_by_intlevel[[il]][, bl]
-    out[, j] <- nc[, j] * S
-  }
-  
-  if (round_out) {
-    out <- round(out)
-    storage.mode(out) <- "integer"
-  }
-  
-  if (verbose) {
-    message("Done.")
-    message("Reference levels inferred from colData(): ",
-            batch_factor, "='", b_ref, "'",
-            if (!is.null(interact_factor)) paste0(", ", interact_factor, "='", i_ref, "'") else "")
-  }
-
-  list(
-    adjusted_counts = out,
-    scaling_tables = scale_by_intlevel,
-    delta_tables   = delta_by_intlevel,
-    batch_levels   = b_levels,
-    interact_levels = int_levels,
-    reference = list(batch = b_ref, interact = i_ref),
-    mode = mode,
-    used_results_names = rnames
-  )
-}
-
+```r
+interaction <- results(dds, name = "Batchb.Sexxy")
+sum(interaction$padj < 0.1, na.rm = TRUE)   # genes whose batch effect differs by sex
 ```
 
-## Apply corrections
+Batches lining up after correction is guaranteed by the arithmetic. It is not evidence that the correction was needed.
 
+## Your own design
+
+`MultiBatch()` accepts any design in which the batch effect can be estimated. Interactions with batch are read from the design.
+
+| Situation | Call |
+|---|---|
+| One batch factor, with or without interactions | `MultiBatch(dds, "Batch")` |
+| Two batch factors | `MultiBatch(dds, c("Site", "Run"))` |
+| A numeric nuisance variable as well | `MultiBatch(dds, "Run", batch_covariates = "RIN")` |
+| Design written as `~ group`, or given as a matrix | `MultiBatch(dds, "Batch", model = ~ Sex * Batch)` |
+
+It stops with an explanation when batch is missing from the design, when the metadata changed after `DESeq()`, or when batch cannot be separated from the other terms.
+
+## Arguments and output
+
+| Argument | Meaning |
+|---|---|
+| `dds` | Fitted `DESeqDataSet` |
+| `batch_factor` | Batch column, or several columns |
+| `interact_factor` | Optional. Checks that this interaction with batch is in the design |
+| `mode` | `"center"` (default): batches meet at their average. `"reference"`: all move to one batch |
+| `reference` | Batch used by `mode = "reference"`. Default: the first level |
+| `use_normalized` | `TRUE` (default): correct counts normalized by size factor. `FALSE`: raw counts |
+| `round_out` | `TRUE` (default): round to integers |
+| `model` | Equivalent formula, when the design does not name batch |
+| `batch_covariates` | Numeric nuisance columns to remove as well |
+| `center_over` | `"shared"` (default): average over the batches that contain every interacting group. `"within"`: align batches inside each group only |
+| `zero_batches` | `"exclude"` (default): for a gene with no reads in a batch, leave that batch out of the average. `"include"`: earlier behaviour |
+| `verbose` | Print what is removed |
+
+The function returns a list. The main elements are:
+
+- `adjusted_counts`: the corrected matrix
+- `log2_shift`: the correction applied to each gene and sample
+- `gene_flags`: genes with no reads in a batch, or that did not converge
+- `support`: number of samples per group and batch
+
+Genes with no reads in one batch cannot be corrected. Filter low counts, and drop these genes before a PCA or clustering:
+
+```r
+corrected <- adj$adjusted_counts[!adj$gene_flags$zero_batch, ]
 ```
-# single
 
-adj_s <- MultiBatch(
-  dds_single,
-  batch_factor    = "Batch",
-  interact_factor = NULL,
-  mode = "center",
-  use_normalized = TRUE,
-  round_out = TRUE,
-  verbose = TRUE)
+## Limits
 
-scaled_counts_single <- adj_s$adjusted_counts
+- **Comparable samples are needed across batches.** If batch is fully confounded with a condition, no method can separate them.
+- **The batch effect must be stable.** In the example it is assumed to be the same at day 0 and day 1. A change over time would be read as a treatment effect, and the design cannot detect it.
+- **A factor that interacts with batch changes meaning.** After double correction, the difference between sexes is the average over batches, not the difference in the first batch.
+- **Only means are corrected.** Differences in variance between batches remain.
+- **An interaction left out of the design stays in the corrected counts.**
 
-# double
-adj_d <- MultiBatch(
-  dds_double,
-  batch_factor    = "Batch",
-  interact_factor = "Sex",
-  mode = "center",
-  use_normalized = TRUE,
-  round_out = TRUE,
-  verbose = TRUE)
+### Why not test corrected counts?
 
-scaled_counts_double <- adj_d$adjusted_counts
-```
-Scaled counts are not meant to be reused for differential expression analysis with DESeq2 or other tools.
+A rerun without batch treats the estimated batch effect as if it were known exactly, so p values come out too small. In the example dataset, fold changes are preserved but many more genes appear significant:
 
-While the contrasts obtained by using DESeq2 on the scaled counts with a design that excludes the *batch* factor will provide the same log2 fold changes as the original DESeq2 analysis, the *p* values and the adjusted *p* values will be skewed, leading to an increase in false positives.
+| Genes with adjusted p < 0.05 | Original model | DESeq2 rerun on corrected counts |
+|---|---|---|
+| Treatment, XY plants | 106 | 329 |
+| Treatment, XX plants | 80 | 313 |
 
-For more detail, please refer to the HTML file.
+This applies to counts corrected by other tools too ([Nygaard et al. 2016](https://doi.org/10.1093/biostatistics/kxv027)).
 
-## Supplementary Figures
+## Other tools
 
-Supplementary Figure 1
-![PCA raw](figures/pca_raw.png)
+limma's `removeBatchEffect` and ComBat-seq can also correct a batch effect that differs by sex, if they are given that information. On the example data the results are then nearly the same:
 
-Supplementary Figure 2
-![PCA single comparison](figures/pca_single_comp.png)
+![PCA after double correction by MultiBatch, limma and ComBat-seq](figures/double_correction_comparison.png)
 
-Supplementary Figure 3
-![PCA comparison](figures/pca_comp.png)
+*Day 0 samples after a correction specific to each sex, by three tools. The code is in [analysis/figures.R](analysis/figures.R).*
 
-Supplementary Figure 4
-![Combat comparison](figures/combat_comparison.png)
+| Situation | Suggestion |
+|---|---|
+| Differential expression | No corrected matrix: put batch in the DESeq2 design |
+| Plots on the count scale, with a DESeq2 model already fitted | MultiBatch |
+| You already work with log-scale values (VST, logCPM) | limma `removeBatchEffect` |
+| Variance clearly differs between batches | ComBat-seq, on raw counts |
+| Batch fully confounded with the condition | None |
+
+## Example data
+
+The dataset is simulated: 1,000 genes and 48 samples from a dioecious plant (XX and XY), with two genotypes, two batches and three replicates per group. Day 0 is vegetative and day 1 is early flowering.
+
+| | Batch A | Batch B |
+|---|---|---|
+| Day 0, XX and XY | control | control |
+| Day 1, XX | control | treated (`treat2`) |
+| Day 1, XY | treated (`treat1`) | control |
+
+Each cell holds 6 samples per sex. The day 0 controls, present in both batches, make the batch effect measurable.
+
+Each gene is affected by every factor, so there are no true null genes. The data show how the method works and are not a benchmark of error rates. The true log2 fold changes are in `data/fold_changes.csv`, and the [data creation page](https://julienroyulaval.github.io/DESeq2-MultiBatch/docs/data_creation.html) shows every step.
+
+## Files
+
+| Path | Content |
+|---|---|
+| `R/MultiBatch.R` | The function |
+| `tests/test_MultiBatch.R` | Its tests: `testthat::test_file("tests/test_MultiBatch.R")` |
+| `data/` | `counts.csv`, `coldata.csv` and the true `fold_changes.csv` |
+| `analysis/1_batch_correction.Rmd`, `2_contrasts.Rmd`, `3_complex_design.Rmd` | Code of the three guides |
+| `analysis/data_creation.Rmd` | Creates the example data |
+| `analysis/build_guides.R` | Rebuilds every page and figure: `Rscript analysis/build_guides.R` |
+| `analysis/figures.R` | Draws the two figures above and Supplementary Figure S3 |
+| `R/plot_style.R` | Colours, symbols and plot functions shared by all pages and figures |
+| `docs/` | The guides as web pages. `JR_data_method_v9_15-01-2026.html` and `JR_data_creation_html_08-09-2025.html` are the earlier versions, kept so that existing links still work |
+| `figures/` | Figures of this page and of the article's supplementary material |
+
+Tested with R 4.5.3, DESeq2 1.50.2, limma 3.66.0 and sva 3.58.0.
+
+<details>
+<summary><b>Supplementary figures of the article</b></summary>
+
+**Figure S1.** PCA of the day 0 samples before correction.
+
+![Figure S1](figures/pca_raw.png)
+
+**Figure S2.** After correction of a single batch effect with MultiBatch, limma and ComBat-seq.
+
+![Figure S2](figures/pca_single_comp.png)
+
+**Figure S3.** After correction of batch and its interaction with sex. limma and ComBat-seq received batches relabelled A, B (XX) and C (XY). The colour of XY B in the right panel is corrected here; it is grey in the published file.
+
+![Figure S3](figures/pca_comp.png)
+
+**Figure S4.** Expression of G441 at day 0, before correction, after ComBat-seq with the same A/B/C labels, and after MultiBatch. With these labels only batch A contains both sexes, so the sex difference of batch A is kept. This comes from the labels, not from ComBat-seq: run once per sex, it gives a result close to MultiBatch.
+
+![Figure S4](figures/combat_comparison.png)
+
+</details>
+
+## Citation
+
+Roy, J., Monthony, A.S., and Torkamaneh, D. 2026. DESeq2-MultiBatch: batch correction for multi-factorial RNA-seq experiments. *Genome* 69: 1–6. [doi:10.1139/gen-2025-0049](https://doi.org/10.1139/gen-2025-0049)
+
+Preprint: [doi:10.1101/2025.04.20.649392](https://doi.org/10.1101/2025.04.20.649392)
+
+## Licence and further reading
+
+The code is released under the [MIT licence](LICENSE).
+
+- [Analyzing RNA-seq data with DESeq2](https://bioconductor.org/packages/release/bioc/vignettes/DESeq2/inst/doc/DESeq2.html), the package vignette
+- [RNA-seq workflow: gene-level exploratory analysis and differential expression](https://bioconductor.org/packages/release/workflows/vignettes/rnaseqGene/inst/doc/rnaseqGene.html)
+- [A guide to creating design matrices for gene expression experiments](https://doi.org/10.12688/f1000research.27893.1) (Law et al. 2020)

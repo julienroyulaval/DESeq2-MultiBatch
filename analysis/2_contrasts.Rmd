@@ -1,0 +1,326 @@
+---
+title: "Guide 2. Calling contrasts"
+author: "Julien Roy"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r child="_guides.md"}
+```
+
+A DESeq2 model with several factors holds many answers. A **contrast** is how you ask for one of them: "what is the effect of the treatment in XY plants?". This guide shows three ways to write a contrast, how to check that it asks the right question, and all the contrasts of the example experiment.
+
+All tests use the original counts, with batch in the design.
+
+```{r setup, message=FALSE, warning=FALSE}
+library(DESeq2)
+source("../R/plot_style.R")   # colours and plots shared by all the guides
+
+coldata <- read.csv("../data/coldata.csv", row.names = "SampleID", stringsAsFactors = TRUE)
+coldata$Day       <- factor(coldata$Day)
+coldata$Treatment <- relevel(coldata$Treatment, ref = "ctrl")
+
+counts <- as.matrix(read.csv("../data/counts.csv", row.names = 1, check.names = FALSE))
+colnames(counts) <- rownames(coldata)
+```
+
+## The model and its coefficients
+
+```{r design, echo=FALSE, fig.width=7, fig.height=3.6}
+plot_design()
+```
+
+*Each box holds 6 samples, 3 of each genotype. The treatment is called `treat1` in XY plants and `treat2` in XX plants.*
+
+```{r model, message=FALSE}
+dds <- DESeqDataSetFromMatrix(counts, coldata,
+  design = ~ Day + Batch + Genotype + Sex + Sex:Batch + Sex:Day + Treatment)
+dds <- DESeq(dds)
+resultsNames(dds)
+```
+
+Every contrast is built from these nine coefficients, so always start by printing them. The first level of each factor is the **reference**: day 0, batch A, genotype c1, XX and control. A coefficient is a change from that reference:
+
+| Coefficient | Meaning |
+|---|---|
+| `Intercept` | Expression in the reference group: XX, day 0, batch A, c1, control |
+| `Day_1_vs_0` | Effect of the photoperiod change **in XX** |
+| `Batch_b_vs_a` | Batch effect **in XX** |
+| `Genotype_c2_vs_c1` | Difference between genotypes |
+| `Sex_xy_vs_xx` | Difference between sexes **at day 0, in batch A** |
+| `Treatment_treat1_vs_ctrl` | Effect of the treatment in XY |
+| `Treatment_treat2_vs_ctrl` | Effect of the treatment in XX |
+| `Batchb.Sexxy` | What to add to the batch effect of XX to get that of XY |
+| `Day1.Sexxy` | What to add to the photoperiod effect of XX to get that of XY |
+
+The last two are interactions. An interaction is never an effect by itself: it is the **difference** between two effects.
+
+## One gene, by hand
+
+The gene G441 responds to almost everything, so it is a good gene to learn with. The first step is always to look at the counts.
+
+```{r g441_all, fig.width=9, fig.height=4.6}
+normalized <- counts(dds, normalized = TRUE)
+
+sex_panel <- factor(toupper(coldata$Sex))
+group     <- factor(paste0("Batch ", toupper(coldata$Batch), "\nDay ", coldata$Day))
+treated   <- data.frame(panel = c("XX", "XY"), pos = c(4, 2), value = 850)
+
+plot_gene(normalized["G441", ], coldata, x = group, panel = sex_panel, title = "G441 in the eight groups") +
+  geom_text(data = treated, label = "treated", size = 3.8, fontface = "bold")
+```
+
+*Each point is a sample (n = 6 per group). Bars and numbers are the group means.*
+
+```{r m441, echo=FALSE}
+m <- function(sex, batch, day) mean(normalized["G441", coldata$Sex == sex & coldata$Batch == batch & coldata$Day == day])
+xx_a0 <- m("xx","a","0"); xx_a1 <- m("xx","a","1"); xx_b0 <- m("xx","b","0"); xx_b1 <- m("xx","b","1")
+xy_a0 <- m("xy","a","0"); xy_a1 <- m("xy","a","1"); xy_b0 <- m("xy","b","0"); xy_b1 <- m("xy","b","1")
+n0 <- function(x) fmt(x, 0)
+exp_xx <- xx_b0 * xx_a1 / xx_a0
+exp_xy <- xy_a0 * xy_b1 / xy_b0
+```
+
+What is the effect of the treatment in XX plants? Comparing treated and control plants at day 1 (`r n0(xx_b1)` and `r n0(xx_a1)`) would be wrong, because they are in different batches. Instead:
+
+1. The untreated plants of batch A give the **photoperiod effect**: from `r n0(xx_a0)` to `r n0(xx_a1)`, a log2 fold change (LFC) of log2(`r n0(xx_a1)`/`r n0(xx_a0)`) = `r fmt(log2(xx_a1/xx_a0))`.
+2. Without treatment, the plants of batch B would have followed the same change: from `r n0(xx_b0)` to an **expected** `r n0(exp_xx)`.
+3. They were observed at `r n0(xx_b1)`. The **treatment effect** is the distance between observed and expected: log2(`r n0(xx_b1)`/`r n0(exp_xx)`) = `r fmt(log2(xx_b1/exp_xx))`.
+
+For XY plants, the control is in batch B, and the same steps give `r fmt(log2(xy_b1/xy_b0))` for photoperiod, an expected count of `r n0(exp_xy)`, and a treatment effect of log2(`r n0(xy_a1)`/`r n0(exp_xy)`) = `r fmt(log2(xy_a1/exp_xy))`.
+
+```{r by_hand, class.source="fold-hide", fig.width=9.5, fig.height=4.6}
+steps <- data.frame(
+  sex   = rep(c("XX", "XY"), each = 4),
+  line  = rep(c("Control batch", "Treated batch"), 4)[c(1, 1, 2, 2, 5, 5, 6, 6)],
+  day   = rep(c(0, 1), 4),
+  value = c(xx_a0, xx_a1, xx_b0, xx_b1, xy_b0, xy_b1, xy_a0, xy_a1),
+  Group = c("XX, batch A", "XX, batch A", "XX, batch B", "XX, batch B",
+            "XY, batch B", "XY, batch B", "XY, batch A", "XY, batch A"))
+expected <- data.frame(sex = c("XX", "XY"), from = c(xx_b0, xy_a0), value = c(exp_xx, exp_xy),
+                       observed = c(xx_b1, xy_a1))
+expected$label <- paste0("Treatment effect: ", fmt(log2(expected$observed / expected$value)))
+
+ggplot(steps, aes(day, value)) +
+  geom_segment(data = expected, aes(x = 0, xend = 1, y = from, yend = value), linetype = 3, linewidth = 0.8, colour = "grey40") +
+  geom_line(aes(group = line, colour = Group), linewidth = 0.8) +
+  geom_point(aes(colour = Group, shape = Group), size = 3.4, stroke = 1.1, fill = "white") +
+  geom_point(data = expected, aes(x = 1, y = value), shape = 4, size = 3, stroke = 1.1, colour = "grey30") +
+  geom_segment(data = expected, aes(x = 1.32, xend = 1.32, y = value, yend = observed),
+               arrow = arrow(length = unit(7, "pt")), linewidth = 0.8) +
+  geom_text(data = expected, aes(x = 1.38, y = sqrt(value * observed), label = label), hjust = 0, size = 3.8) +
+  geom_text(data = expected, aes(x = 1.38, y = value, label = paste("Expected:", fmt(value, 0))), hjust = 0, size = 3.8, colour = "grey30") +
+  geom_text(aes(label = fmt(value, 0), hjust = ifelse(day == 0, 1.5, -0.6)), size = 3.8) +
+  facet_wrap(~ sex) +
+  scale_group() + scale_y_log10() +
+  scale_x_continuous(breaks = c(0, 1), labels = c("Day 0", "Day 1"), limits = c(-0.2, 2.35)) +
+  labs(title = "G441: the treatment effect is the distance between observed and expected",
+       x = NULL, y = "Mean normalized count (log scale)")
+```
+
+*Solid lines are observed means. The dotted line applies the photoperiod effect of the control batch to the batch that was treated.*
+
+This reasoning assumes that photoperiod has the same effect in both batches.
+
+### Does the model find these values?
+
+Only if the design is complete. Here are both effects in XX plants, with three designs:
+
+```{r three_designs, message=FALSE}
+fit <- function(design) DESeq(DESeqDataSetFromMatrix(counts, coldata, design))
+
+designs <- list(
+  "No batch"                = fit(~ Day + Sex + Sex:Day + Treatment),
+  "Batch"                   = fit(~ Day + Batch + Sex + Sex:Day + Treatment),
+  "Batch and Sex:Batch"     = fit(~ Day + Batch + Sex + Sex:Batch + Sex:Day + Treatment))
+
+# independentFiltering = FALSE keeps an adjusted p value for every gene,
+# so that the contrasts of this guide can be compared
+effect <- function(dds, name) results(dds, name = name, independentFiltering = FALSE)["G441", ]
+```
+
+```{r three_plot, class.source="fold-hide", fig.width=10, fig.height=3.6}
+get <- function(name) do.call(rbind, lapply(names(designs), function(n) {
+  r <- effect(designs[[n]], name)
+  data.frame(label = n, lfc = r$log2FoldChange, se = r$lfcSE, p = r$pvalue, padj = r$padj)
+}))
+day_xx <- get("Day_1_vs_0"); trt_xx <- get("Treatment_treat2_vs_ctrl")
+plot_estimates(day_xx, "G441, XX: photoperiod effect", expected = log2(xx_a1/xx_a0)) +
+  plot_estimates(trt_xx, "G441, XX: treatment effect", expected = log2(xx_b1/exp_xx))
+```
+
+*Dotted lines are the values calculated by hand above.*
+
+Only the complete design gives the values calculated by hand. Without batch, the treatment appears to **increase** the expression of G441 (`r fmt(trt_xx$lfc[1])`, adjusted p = `r fmt(trt_xx$padj[1], 3)`), when it actually **decreases** it (`r fmt(trt_xx$lfc[3])`). With a single batch effect, the result is in between, because the batch effect of this gene is strong in XX and weak in XY.
+
+
+Note that the p value improves with the complete design (from `r fmt(trt_xx$p[1], 3)` to `r fmt(trt_xx$p[3], 3)`), while the adjusted p value goes from `r fmt(trt_xx$padj[1], 3)` to `r fmt(trt_xx$padj[3], 3)`. The adjustment depends on all the genes: once batch is modelled, far fewer genes appear to respond to the treatment, so the correction for multiple testing is stricter.
+
+## Three ways to call a contrast
+
+The question for this section: **what is the effect of photoperiod in XY plants?** From the plot above, we expect log2(`r n0(xy_b1)`/`r n0(xy_b0)`) = `r fmt(log2(xy_b1/xy_b0))` for G441.
+
+### 1. Coefficient names
+
+`Day_1_vs_0` is the effect in XX. Adding the interaction gives the effect in XY:
+
+```{r by_name}
+by_name <- results(dds, contrast = list(c("Day_1_vs_0", "Day1.Sexxy")), independentFiltering = FALSE)
+by_name["G441", ]
+```
+
+### 2. A contrast vector
+
+A contrast vector gives one weight to each coefficient, in the order of `resultsNames(dds)`:
+
+```{r by_vector}
+by_vector <- results(dds, contrast = c(0, 1, 0, 0, 0, 0, 0, 0, 1), independentFiltering = FALSE)
+by_vector["G441", "log2FoldChange"]
+```
+
+It is easy to put a number in the wrong place, and the order changes with the design. This small function builds the same vector from the names, and stops if a name is misspelled:
+
+```{r helper}
+contrast_vector <- function(dds, weights) {
+  coefs <- resultsNames(dds)
+  stopifnot(all(names(weights) %in% coefs))
+  v <- setNames(numeric(length(coefs)), coefs)
+  v[names(weights)] <- weights
+  v
+}
+
+photoperiod_xy <- contrast_vector(dds, c(Day_1_vs_0 = 1, Day1.Sexxy = 1))
+photoperiod_xy
+```
+
+### 3. The model matrix
+
+The model matrix has one row per sample and one column per coefficient. The average of the rows of a group describes that group, and the difference between two groups is a contrast. This method comes from the [tutorial of Hugo Tavares](https://github.com/tavareshugo/tutorial_DESeq2_contrasts).
+
+```{r by_matrix}
+mod_mat <- model.matrix(design(dds), colData(dds))
+
+# control XY plants, day 1 minus day 0
+day1 <- colMeans(mod_mat[dds$Sex == "xy" & dds$Day == "1" & dds$Treatment == "ctrl", ])
+day0 <- colMeans(mod_mat[dds$Sex == "xy" & dds$Day == "0", ])
+first_try <- day1 - day0
+
+results(dds, contrast = first_try, independentFiltering = FALSE)["G441", "log2FoldChange"]
+```
+
+This is not the `r fmt(by_name["G441", "log2FoldChange"])` that we expect. The weights show why:
+
+```{r by_matrix_fixed}
+# the same groups, both in batch B
+day0_b <- colMeans(mod_mat[dds$Sex == "xy" & dds$Day == "0" & dds$Batch == "b", ])
+same_batch <- day1 - day0_b
+
+results(dds, contrast = same_batch, independentFiltering = FALSE)["G441", "log2FoldChange"]
+```
+
+```{r weights_plot, class.source="fold-hide", fig.width=8.5, fig.height=3.4}
+plot_weights(list("Contrast vector" = photoperiod_xy, "Model matrix,\nfirst try" = first_try,
+                  "Model matrix,\nsame batch" = same_batch),
+             resultsNames(dds), leaks = c("Batch_b_vs_a", "Batchb.Sexxy"),
+             title = "Weights for the photoperiod effect in XY (red: batch mixed into the contrast)")
+```
+
+```{r batch_xy, echo=FALSE}
+batch_xy <- results(dds, contrast = list(c("Batch_b_vs_a", "Batchb.Sexxy")), independentFiltering = FALSE)["G441", "log2FoldChange"]
+```
+
+At day 1, the control XY plants are all in batch B. At day 0, half of them are in batch A. The first try therefore adds half of the batch effect of XY (`r fmt(batch_xy)` / 2 = `r fmt(batch_xy/2)`) to the photoperiod effect. Choosing both groups in the same batch removes it.
+
+**With this method, always print the weights.** A coefficient that has nothing to do with your question must have a weight of 0.
+
+### When samples are missing
+
+Let's remove one sample, a c2 plant (XY, day 0, batch B), and call the same contrast:
+
+```{r unbalanced, message=FALSE}
+kept <- rownames(coldata) != "Sample35"
+dds_47 <- DESeq(DESeqDataSetFromMatrix(counts[, kept], coldata[kept, ], design(dds)))
+
+vector_47 <- contrast_vector(dds_47, c(Day_1_vs_0 = 1, Day1.Sexxy = 1))
+
+# rebuild the model matrix: the old one still has 48 rows, and would select the wrong samples
+mod_mat_47 <- model.matrix(design(dds_47), colData(dds_47))
+xy_b <- dds_47$Sex == "xy" & dds_47$Batch == "b"
+matrix_47 <- colMeans(mod_mat_47[xy_b & dds_47$Day == "1", ]) - colMeans(mod_mat_47[xy_b & dds_47$Day == "0", ])
+```
+
+```{r unbalanced_plot, class.source="fold-hide", fig.width=8.5, fig.height=3}
+plot_weights(list("Contrast vector" = vector_47, "Model matrix" = matrix_47), resultsNames(dds_47),
+             leaks = "Genotype_c2_vs_c1",
+             title = "Weights without Sample35 (red: genotype mixed into the contrast)")
+```
+
+```{r unbalanced_values, echo=FALSE}
+r47v <- results(dds_47, contrast = vector_47, independentFiltering = FALSE)$log2FoldChange
+r47m <- results(dds_47, contrast = matrix_47, independentFiltering = FALSE)$log2FoldChange
+g <- match("G441", rownames(dds_47))
+```
+
+The model matrix now puts a weight of 0.1 on genotype: c2 is 2 samples out of 5 at day 0 (40%), but 3 out of 6 at day 1 (50%). For G441 the result hardly changes (`r fmt(r47m[g], 3)` instead of `r fmt(r47v[g], 3)`), but other genes move by up to `r fmt(max(abs(r47m - r47v)))`. The contrast vector does not depend on the number of samples. [Guide 3](3_complex_design.html) covers unbalanced genotypes in detail, with a safe way to use the model matrix.
+
+### Which one to use?
+
+| Method | Good for | Watch out for |
+|---|---|---|
+| Coefficient names | Simple contrasts | Cannot mix different weights, such as 1 on a coefficient and 0.5 on another |
+| Contrast vector | Any contrast. **Recommended for complex designs** | The order of the coefficients: build it from the names |
+| Model matrix | Describing groups in words | Uneven groups: print the weights, and rebuild the matrix after removing samples |
+
+## All the contrasts of this experiment
+
+```{r all_contrasts}
+contrasts <- list(
+  "Treatment, XX"                        = c(Treatment_treat2_vs_ctrl = 1),
+  "Treatment, XY"                        = c(Treatment_treat1_vs_ctrl = 1),
+  "Photoperiod, XX"                      = c(Day_1_vs_0 = 1),
+  "Photoperiod, XY"                      = c(Day_1_vs_0 = 1, Day1.Sexxy = 1),
+  "Sex (XY vs XX), day 0"                = c(Sex_xy_vs_xx = 1, Batchb.Sexxy = 0.5),
+  "Sex (XY vs XX), day 1"                = c(Sex_xy_vs_xx = 1, Batchb.Sexxy = 0.5, Day1.Sexxy = 1),
+  "Genotype (c2 vs c1)"                  = c(Genotype_c2_vs_c1 = 1),
+  "Batch (B vs A), XX"                   = c(Batch_b_vs_a = 1),
+  "Batch (B vs A), XY"                   = c(Batch_b_vs_a = 1, Batchb.Sexxy = 1),
+  "Does photoperiod differ between sexes?" = c(Day1.Sexxy = 1),
+  "Does batch differ between sexes?"     = c(Batchb.Sexxy = 1))
+
+called <- lapply(contrasts, function(w)
+  results(dds, contrast = contrast_vector(dds, w), independentFiltering = FALSE))
+```
+
+```{r contrast_table, class.source="fold-hide"}
+knitr::kable(data.frame(
+  Question = names(contrasts),
+  Weights  = sapply(contrasts, function(w) paste(ifelse(w == 1, "", paste0(w, " × ")), "`", names(w), "`", sep = "", collapse = " + ")),
+  G441     = sapply(called, function(r) r["G441", "log2FoldChange"]),
+  Genes    = sapply(called, function(r) sum(r$padj < 0.05, na.rm = TRUE)), row.names = NULL),
+  digits = 2, col.names = c("Question", "Weights (all others are 0)", "G441, log2 fold change", "Genes, adjusted p < 0.05"))
+```
+
+For the sex effect, the weight of **0.5** on `Batchb.Sexxy` gives the average of the two batches. With 0, it would be the sex effect in batch A only.
+
+## Key points
+
+- Plot the counts first, and calculate the expected fold change by hand for one gene. If the contrast disagrees, look at the weights.
+- Print `resultsNames(dds)`, and know the reference level of each factor.
+- An interaction is a difference between two effects. Add it to the main effect to get the effect in the other group.
+- Build contrast vectors from the names of the coefficients.
+- Keep batch in the design, with its interaction if the batch effect differs between groups.
+
+**Next:** [Guide 3](3_complex_design.html) adds genotype interactions and unbalanced groups.
+
+## Resources
+
+- [Analyzing RNA-seq data with DESeq2](https://bioconductor.org/packages/release/bioc/vignettes/DESeq2/inst/doc/DESeq2.html), the package vignette
+- [A guide to creating design matrices for gene expression experiments](https://doi.org/10.12688/f1000research.27893.1) (Law et al. 2020)
+- [Exploring design matrices with ExploreModelMatrix](https://doi.org/10.12688/f1000research.24187.2) (Soneson et al. 2020)
+- [Contrasts from the model matrix](https://github.com/tavareshugo/tutorial_DESeq2_contrasts) (Hugo Tavares)
+
+## Session information
+
+```{r session}
+sessionInfo()
+```

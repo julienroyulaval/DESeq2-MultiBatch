@@ -1,0 +1,11 @@
+html_document:
+  self_contained: true
+  mathjax: null
+  theme: flatly
+  highlight: tango
+  code_folding: show
+  toc: true
+  toc_depth: 2
+  toc_float:
+    collapsed: false
+  css: _style.css

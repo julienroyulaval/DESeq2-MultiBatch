@@ -1,0 +1,397 @@
+---
+title: "Guide 1. Batch correction with DESeq2-MultiBatch"
+author: "Julien Roy"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r child="_guides.md"}
+```
+
+A batch effect can hide the biology in a PCA, a heatmap or a clustering. It can also differ between groups: here, XX and XY plants do not react the same way to the conditions of each batch. `MultiBatch()` removes both kinds of batch effect from the counts, using a model that you have already fitted with DESeq2.
+
+::: {.note}
+**Corrected counts are for plots and other downstream analyses.** Every differential expression test stays on the original counts, with batch in the design. As the article states, "hypothesis testing is performed on the original DESeq2 model fit".
+:::
+
+## Quick start
+
+```{r setup, message=FALSE, warning=FALSE}
+library(DESeq2)
+source("../R/MultiBatch.R")
+source("../R/plot_style.R")   # colours and plots shared by all the guides
+```
+
+```{r load}
+# 1. Load the example data: 1,000 genes, 48 samples
+coldata <- read.csv("../data/coldata.csv", row.names = "SampleID", stringsAsFactors = TRUE)
+coldata$Day <- factor(coldata$Day)
+
+counts <- as.matrix(read.csv("../data/counts.csv", row.names = 1, check.names = FALSE))
+colnames(counts) <- rownames(coldata)
+```
+
+```{r quick, message=FALSE}
+# 2. Fit the model, with batch and its interaction with sex
+dds <- DESeqDataSetFromMatrix(counts, coldata,
+  design = ~ Day + Batch + Genotype + Sex + Sex:Batch + Sex:Day + Treatment)
+dds <- DESeq(dds)
+
+# 3. Test on this original model
+treatment_xy <- results(dds, name = "Treatment_treat1_vs_ctrl")
+
+# 4. Correct the counts, for plots
+adj <- MultiBatch(dds, batch_factor = "Batch", interact_factor = "Sex")
+corrected <- adj$adjusted_counts
+```
+
+The rest of this page explains each step.
+
+## The experiment
+
+```{r design, echo=FALSE, fig.width=7, fig.height=3.6}
+plot_design()
+```
+
+*Each box holds 6 samples, 3 of each genotype (c1 and c2). Day 0 is the vegetative stage and day 1 is early flowering.*
+
+XX and XY plants had to be separated for the treatments, so at day 1 the treated and control plants of a sex are always in different batches. Comparing them directly would mix the treatment with the batch. The day 0 samples solve this: they are untreated controls, present in both batches, so any difference between batches at day 0 is a batch effect.
+
+The method relies on four assumptions:
+
+| Assumption | Why it matters |
+|---|---|
+| Comparable samples exist in every batch | Without them, batch cannot be separated from the treatment |
+| The batch effect is the same at day 0 and day 1 | A batch effect that changes over time would look like a treatment effect. This design cannot detect it |
+| The design is complete | An interaction with batch that is left out stays in the corrected counts |
+| Batch multiplies the expression of a gene | Differences in variance between batches are not corrected |
+
+## What batch does to one gene
+
+The gene G78 (G078 in Figure 1 of the article) shows the problem at day 0.
+
+```{r day0}
+day0 <- coldata$Day == "0"
+normalized <- counts(dds, normalized = TRUE)
+```
+
+```{r g78, fig.width=7.5, fig.height=4.2}
+sex_panel   <- factor(toupper(coldata$Sex))
+batch_label <- factor(paste("Batch", toupper(coldata$Batch)))
+
+plot_gene(normalized["G78", day0], coldata[day0, ], x = batch_label[day0], panel = sex_panel[day0],
+          title = "G78 at day 0: a strong batch effect in XX plants, almost none in XY plants")
+```
+
+*Each point is a sample (n = 6 per group). Bars and numbers are the group means. Colours and symbols are the same in all the guides: orange circles for XX, blue triangles for XY, filled for batch A, open for batch B.*
+
+```{r g78_values, echo=FALSE}
+group_mean <- function(gene, sex, batch, day = "0")
+  mean(normalized[gene, coldata$Sex == sex & coldata$Batch == batch & coldata$Day == day])
+m78 <- sapply(c(xx = "xx", xy = "xy"), function(s) sapply(c(a = "a", b = "b"), function(b) group_mean("G78", s, b)))
+```
+
+In XX plants, the mean goes from `r fmt(m78["a","xx"], 0)` in batch A to `r fmt(m78["b","xx"], 0)` in batch B, `r fmt(m78["b","xx"] / m78["a","xx"], 1)` times more. In XY plants it hardly moves, from `r fmt(m78["a","xy"], 0)` to `r fmt(m78["b","xy"], 0)`. These are all untreated plants of the same age, so this is a batch effect, and it depends on sex.
+
+## Batch in the model comes first
+
+Before correcting anything, batch belongs in the DESeq2 design. Here is the effect of sex on the gene G164 at day 0, with three designs:
+
+```{r three_designs, message=FALSE}
+fit0 <- function(design) DESeq(DESeqDataSetFromMatrix(counts[, day0], coldata[day0, ], design))
+
+dds_sex         <- fit0(~ Sex)
+dds_batch       <- fit0(~ Sex + Batch)
+dds_interaction <- fit0(~ Sex + Batch + Sex:Batch)
+
+# With the interaction, "Sex_xy_vs_xx" is the sex effect in batch A only.
+# Adding half of the interaction gives the average of the two batches.
+resultsNames(dds_interaction)
+
+sex_effect <- list(
+  "~ Sex"                     = results(dds_sex,         name = "Sex_xy_vs_xx", independentFiltering = FALSE),
+  "~ Sex + Batch"             = results(dds_batch,       name = "Sex_xy_vs_xx", independentFiltering = FALSE),
+  "~ Sex + Batch + Sex:Batch" = results(dds_interaction, contrast = c(0, 1, 0, 0.5), independentFiltering = FALSE))
+```
+
+```{r three_plot, class.source="fold-hide", fig.width=10, fig.height=4}
+p1 <- plot_gene(normalized["G164", day0], coldata[day0, ], x = batch_label[day0], panel = sex_panel[day0],
+                title = "G164 at day 0") + guides(colour = "none", shape = "none")
+p2 <- plot_estimates(data.frame(label = names(sex_effect),
+                                lfc = sapply(sex_effect, function(r) r["G164", "log2FoldChange"]),
+                                se  = sapply(sex_effect, function(r) r["G164", "lfcSE"])),
+                     title = "G164: sex effect (XY vs XX) with each design")
+p1 + p2
+```
+
+```{r three_table, echo=FALSE}
+disp <- sapply(list(dds_sex, dds_batch, dds_interaction), function(d) dispersions(d)[match("G164", rownames(d))])
+knitr::kable(data.frame(Design = paste0("`", names(sex_effect), "`"),
+  lfc = sapply(sex_effect, function(r) r["G164", "log2FoldChange"]),
+  padj = signif(sapply(sex_effect, function(r) r["G164", "padj"]), 2), disp = disp, row.names = NULL),
+  digits = c(0, 2, 5, 2), col.names = c("Design", "log2 fold change", "Adjusted p value", "Dispersion (unexplained variation)"))
+```
+
+The three designs give a similar sex effect, because the day 0 samples are balanced. What changes is the **precision**. For this gene, batch acts in opposite directions in XX and XY. Without the interaction, the model counts this as noise. With it, the unexplained variation drops from `r fmt(disp[1])` to `r fmt(disp[3])`, and the confidence interval becomes narrower.
+
+## How the correction works
+
+DESeq2 gives the batch effect of each gene as a log2 fold change (LFC). `MultiBatch()` moves both batches to the midpoint: batch A is multiplied by 2^(LFC/2)^ and batch B by 2^(-LFC/2)^. If a gene is 4 times higher in batch B, batch A is doubled and batch B is halved. Neither batch is used as the reference.
+
+There are two versions:
+
+- **Single correction:** one batch effect for all samples (equations 1 and 2 of the article).
+- **Double correction:** a separate batch effect for XX and for XY (equations 3 to 6).
+
+```{r correct, message=FALSE}
+# Single correction: no Sex:Batch in the design
+dds_single <- DESeqDataSetFromMatrix(counts, coldata,
+  design = ~ Day + Batch + Genotype + Sex + Sex:Day + Treatment)
+dds_single <- DESeq(dds_single)
+
+single <- MultiBatch(dds_single, batch_factor = "Batch", verbose = FALSE)$adjusted_counts
+
+# Double correction: Sex:Batch is in the design
+double <- MultiBatch(dds, batch_factor = "Batch", interact_factor = "Sex", verbose = FALSE)$adjusted_counts
+```
+
+```{r g78_steps, class.source="fold-hide", fig.width=10, fig.height=6.4}
+steps  <- list("before correction" = normalized, "single correction" = single, "double correction" = double)
+panels <- paste0(rep(toupper(coldata$Sex[day0]), 3), ", ", rep(names(steps), each = sum(day0)))
+panels <- factor(panels, paste0(rep(c("XX", "XY"), each = 3), ", ", names(steps)))
+
+plot_gene(unlist(lapply(steps, function(m) m["G78", day0])), coldata[rep(which(day0), 3), ],
+          x = rep(batch_label[day0], 3), panel = panels, title = "G78 at day 0") +
+  facet_wrap(~ panel, nrow = 2)
+```
+
+The single correction applies the same shift to both sexes. It is too small for XX, and it creates a batch difference in XY that did not exist. The double correction aligns both sexes.
+
+The same can be seen on all genes at once, with a PCA of the day 0 samples:
+
+```{r vst}
+# Variance stabilizing transformation (log2-like values), the same way for every matrix
+no_batch <- ~ Day + Genotype + Sex + Sex:Day + Treatment
+to_vst <- function(x) {
+  x <- round(x)
+  storage.mode(x) <- "integer"
+  assay(vst(DESeqDataSetFromMatrix(x, coldata, design = no_batch), blind = FALSE))
+}
+
+vst_before <- to_vst(normalized)
+vst_single <- to_vst(single)
+vst_double <- to_vst(double)
+```
+
+```{r pca, fig.width=11, fig.height=4.6}
+in_a_row(plot_pca(vst_before[, day0], coldata[day0, ], "Before correction", limits = c(-14, 14)),
+         plot_pca(vst_single[, day0], coldata[day0, ], "Single correction", limits = c(-14, 14)),
+         plot_pca(vst_double[, day0], coldata[day0, ], "Double correction", limits = c(-14, 14)))
+```
+
+Before correction, filled and open symbols are apart: samples group by batch. The single correction leaves a gap in each sex. After the double correction, both batches overlap. The two groups that remain within each sex are the two genotypes, which is biology that we want to keep.
+
+## Single or double correction?
+
+A double correction estimates more effects from the same samples, so it adds some noise. Use it only if the batch effect really differs between groups. Three checks help to decide.
+
+**1. Test the interaction.** This is the most direct check. It uses the original counts:
+
+```{r interaction}
+interaction <- results(dds, name = "Batchb.Sexxy")
+sum(interaction$padj < 0.1, na.rm = TRUE)
+```
+
+**2. Compare the batch effect of XX and XY.** If both sexes had the same batch effect, all genes would follow the dashed line:
+
+```{r scatter, class.source="fold-hide", fig.width=6, fig.height=6}
+batch <- data.frame(
+  xx = results(dds, name = "Batch_b_vs_a")$log2FoldChange,
+  xy = results(dds, contrast = list(c("Batch_b_vs_a", "Batchb.Sexxy")))$log2FoldChange,
+  differs = !is.na(interaction$padj) & interaction$padj < 0.1)
+batch <- batch[order(batch$differs), ]
+limits <- range(batch$xx, batch$xy)
+
+ggplot(batch, aes(xx, xy, colour = differs, shape = differs)) +
+  geom_abline(linetype = 2, colour = "grey40") +
+  geom_point(size = 1.7, alpha = 0.7) +
+  scale_colour_manual(values = c("grey65", "black"), labels = c("Not detected", "Differs between sexes (padj < 0.1)")) +
+  scale_shape_manual(values = c(16, 17), labels = c("Not detected", "Differs between sexes (padj < 0.1)")) +
+  coord_equal(xlim = limits, ylim = limits) +
+  labs(title = "Batch effect of each gene (dashed line: identical in both sexes)",
+       x = "Batch effect in XX (log2 fold change, B vs A)", y = "Batch effect in XY (log2 fold change, B vs A)")
+```
+
+**3. Measure what a single correction leaves behind.** Take the mean of each gene in batch A and in batch B, among day 0 samples of the same sex. The typical difference over all genes (root mean square, RMS) tells how far apart the batches are:
+
+```{r distance}
+batch_distance <- function(x, sex) {
+  i <- day0 & coldata$Sex == sex
+  gap <- rowMeans(x[, i & coldata$Batch == "b"]) - rowMeans(x[, i & coldata$Batch == "a"])
+  sqrt(mean(gap^2))
+}
+matrices <- list("Before\ncorrection" = vst_before, "Single\ncorrection" = vst_single, "Double\ncorrection" = vst_double)
+distances <- expand.grid(step = names(matrices), sex = c("XX", "XY"))
+distances$rms <- mapply(function(m, s) batch_distance(matrices[[m]], tolower(s)),
+                        as.character(distances$step), as.character(distances$sex))
+```
+
+```{r distance_plot, class.source="fold-hide", fig.width=7, fig.height=3.8}
+distances$pos <- as.numeric(distances$step) + ifelse(distances$sex == "XX", -0.12, 0.12)
+ggplot(distances, aes(pos, rms, colour = sex, shape = sex)) +
+  geom_segment(aes(xend = pos, yend = 0), linewidth = 0.7) +
+  geom_point(size = 3.2) +
+  geom_text(aes(label = fmt(rms), hjust = ifelse(sex == "XX", 1.35, -0.35)), size = 3.8, colour = "black") +
+  scale_colour_manual(values = sex_colours) + scale_shape_manual(values = c(XX = 16, XY = 17)) +
+  scale_x_continuous(breaks = 1:3, labels = names(matrices), limits = c(0.6, 3.4)) +
+  scale_y_continuous(limits = c(0, NA), expand = expansion(c(0, 0.08))) +
+  labs(title = "Distance between batches, over all genes, at day 0", x = NULL,
+       y = "RMS difference, batch B vs A\n(log2 scale)")
+```
+
+```{r distance_values, echo=FALSE}
+dv <- function(step, sex) fmt(distances$rms[grepl(step, distances$step) & distances$sex == sex])
+```
+
+Here, `r sum(interaction$padj < 0.1, na.rm = TRUE)` genes have a batch effect that differs between sexes, and a single correction leaves about half of the distance (`r dv("Single", "XX")` of `r dv("Before", "XX")` in XX, `r dv("Single", "XY")` of `r dv("Before", "XY")` in XY). A double correction is justified.
+
+Two cautions when you read these checks:
+
+- **A distance close to 0 after the double correction proves nothing.** The effect that is removed is the one being measured, so this is guaranteed by the arithmetic. The useful values are the first two.
+- **The distance never reaches 0 with a single correction,** even when both sexes have the same batch effect, because the means of small groups always differ by chance. [Guide 3](3_complex_design.html#how-large-is-each-part-of-the-batch-effect) measures each part of the batch effect with this noise removed, and adds genotype.
+
+## The full experiment
+
+The correction was estimated and applied on all 48 samples. Here is the same PCA for both days:
+
+```{r pca_full, class.source="fold-hide", fig.width=8, fig.height=9}
+full_pca <- function(x, title) {
+  d <- pca_scores(x, coldata)
+  pct <- attr(d, "percent")
+  d$Day <- paste("Day", d$Day)
+  treated <- d[d$Treatment != "ctrl", ]
+  ggplot(d, aes(PC1, PC2, colour = Group, shape = Group)) +
+    geom_point(data = treated, size = 5.4, shape = 21, colour = "grey55", stroke = 0.5) +
+    geom_point(size = 2.2, stroke = 1) +
+    scale_group() + facet_wrap(~ Day) +
+    coord_equal(xlim = c(-24, 18), ylim = c(-18, 14)) +
+    labs(title = title, x = paste0("PC1 (", pct[1], "%)"), y = paste0("PC2 (", pct[2], "%)")) +
+    theme(panel.grid.major.y = element_blank())
+}
+full_pca(vst_before, "Before correction") + full_pca(vst_double, "Double correction") +
+  plot_layout(ncol = 1, guides = "collect") & theme(legend.position = "bottom")
+```
+
+*Samples with a grey ring were treated.*
+
+At day 0, the batches overlap after correction. At day 1, filled and open symbols remain apart, and this is expected: in each sex, one batch is treated and the other is not, so what remains is the treatment effect (and any batch effect that would have changed between days, see the assumptions).
+
+## Comparison with limma and ComBat-seq
+
+Two other tools are widely used to correct a batch effect: `removeBatchEffect` from limma and `ComBat_seq` from sva. They can also correct a batch effect that differs by sex, if they are given that information. To be fair, we compare single with single, and double with double.
+
+```{r other_single, message=FALSE, results="hide"}
+keep <- model.matrix(no_batch, coldata)   # the effects to preserve
+
+# Single correction
+limma_single  <- limma::removeBatchEffect(vst_before, batch = coldata$Batch, design = keep)
+combat_single <- sva::ComBat_seq(counts, batch = coldata$Batch, covar_mod = keep)
+```
+
+```{r other_double, message=FALSE, results="hide"}
+# limma, double correction: one batch column for each sex
+b <- ifelse(coldata$Batch == "a", 1, -1)
+batch_by_sex <- cbind(xx = b * (coldata$Sex == "xx"), xy = b * (coldata$Sex == "xy"))
+limma_double <- limma::removeBatchEffect(vst_before, design = keep, covariates = batch_by_sex)
+
+# ComBat-seq, double correction: one run for each sex
+combat_double <- counts
+for (s in levels(coldata$Sex)) {
+  i <- coldata$Sex == s
+  covariates <- model.matrix(~ Day + Genotype + Treatment, droplevels(coldata[i, ]))
+  combat_double[, i] <- sva::ComBat_seq(counts[, i], batch = coldata$Batch[i], covar_mod = covariates)
+}
+```
+
+```{r other_pca, class.source="fold-hide", message=FALSE, fig.width=11, fig.height=8.8}
+six <- list("MultiBatch, single" = vst_single, "limma, single" = limma_single, "ComBat-seq, single" = to_vst(combat_single),
+            "MultiBatch, double" = vst_double, "limma, double" = limma_double, "ComBat-seq, double" = to_vst(combat_double))
+wrap_plots(lapply(names(six), function(n) plot_pca(six[[n]][, day0], coldata[day0, ], n, limits = c(-14, 14))),
+           nrow = 2, guides = "collect") & theme(legend.position = "bottom")
+```
+
+```{r other_table, class.source="fold-hide"}
+all_vst <- c(list("Before correction" = vst_before), six)
+knitr::kable(data.frame(Correction = names(all_vst),
+                        XX = sapply(all_vst, batch_distance, "xx"),
+                        XY = sapply(all_vst, batch_distance, "xy"), row.names = NULL),
+             digits = 2, col.names = c("Correction", "Distance between batches, XX", "Distance between batches, XY"))
+```
+
+**The three tools agree when they are given the same information.** The single corrections leave the same gap, and the double corrections close it. limma reaches exactly 0 because it subtracts the very means used in this table. This does not make it better.
+
+What differs is how each tool is used:
+
+| | MultiBatch | limma | ComBat-seq |
+|---|---|---|---|
+| Starts from | A fitted DESeq2 model | Log-scale values | Raw counts |
+| Returns | Normalized counts | Log-scale values | Counts |
+| Batch effect by group | One argument | A custom covariate table | One run per group |
+| Corrects differences in variance | No | No | Yes |
+
+| Your situation | Suggestion |
+|---|---|
+| Differential expression | No corrected matrix. Put batch in the DESeq2 design |
+| Plots on the count scale, with a DESeq2 model already fitted | MultiBatch |
+| You already work with log-scale values | limma |
+| The variance clearly differs between batches | ComBat-seq |
+| Batch fully confounded with the condition | None: no tool can separate them |
+
+## Why not test the corrected counts?
+
+This check is **not an analysis to copy**. We run DESeq2 again on the corrected counts, without batch in the design, and compare with the original model:
+
+```{r rerun, message=FALSE}
+dds_rerun <- DESeq(DESeqDataSetFromMatrix(double, coldata, design = no_batch))
+
+n_genes <- function(dds, name) sum(results(dds, name = name, independentFiltering = FALSE)$padj < 0.05, na.rm = TRUE)
+```
+
+```{r rerun_table, echo=FALSE}
+n <- c(n_genes(dds, "Treatment_treat1_vs_ctrl"), n_genes(dds_rerun, "Treatment_treat1_vs_ctrl"),
+       n_genes(dds, "Treatment_treat2_vs_ctrl"), n_genes(dds_rerun, "Treatment_treat2_vs_ctrl"))
+r_lfc <- cor(results(dds, name = "Treatment_treat1_vs_ctrl")$log2FoldChange,
+             results(dds_rerun, name = "Treatment_treat1_vs_ctrl")$log2FoldChange)
+knitr::kable(data.frame(c("Treatment, XY plants", "Treatment, XX plants"), n[c(1, 3)], n[c(2, 4)]),
+  col.names = c("Genes with adjusted p < 0.05", "Original model (correct)", "Rerun on corrected counts (wrong)"))
+```
+
+The fold changes are the same (correlation `r if (r_lfc > 0.9995) "above 0.999" else paste("of", fmt(r_lfc, 3))`), but the rerun calls three to four times as many genes. It treats the estimated batch effect as if it were known exactly, so its p values are too small. This applies to counts corrected by any tool ([Nygaard et al. 2016](https://doi.org/10.1093/biostatistics/kxv027)).
+
+## Using it on your own data
+
+`MultiBatch()` reads the interactions with batch from your design, so it is not limited to this example:
+
+```{r other_designs, eval=FALSE}
+MultiBatch(dds, "Batch")                              # one batch factor, with or without interactions
+MultiBatch(dds, c("Site", "Run"))                     # two batch factors
+MultiBatch(dds, "Run", batch_covariates = "RIN")      # a numeric nuisance variable as well
+MultiBatch(dds, "Batch", model = ~ Sex * Batch)       # design written as ~ group, or as a matrix
+MultiBatch(dds, "Batch", mode = "reference")          # move all samples to the first batch
+```
+
+It stops with an explanation when the batch effect cannot be estimated. Before a PCA or a clustering, filter the genes with low counts, and drop those with no reads in one of the batches, which no method can correct:
+
+```{r zero, eval=FALSE}
+corrected <- adj$adjusted_counts[!adj$gene_flags$zero_batch, ]
+```
+
+One thing changes meaning after a double correction: the difference between XX and XY becomes the **average of the two batches**, not the difference in batch A.
+
+**Next:** [Guide 2](2_contrasts.html) shows how to extract each effect from the model.
+
+## Session information
+
+```{r session}
+sessionInfo()
+```
