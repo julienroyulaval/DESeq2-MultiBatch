@@ -12,7 +12,12 @@ DESeq2 handles batch inside its model, so differential expression needs no corre
 
 **Contents:** [Quick start](#quick-start) · [How it works](#how-it-works) · [Your own design](#your-own-design) · [Arguments and output](#arguments-and-output) · [Limits](#limits) · [Other tools](#other-tools) · [Example data](#example-data) · [Files](#files) · [Citation](#citation)
 
-The [workflow guide](https://julienroyulaval.github.io/DESeq2-MultiBatch/docs/JR_data_method_v9_15-01-2026.html) goes further, with worked examples, comparisons and several ways to call contrasts.
+**Guides**, with the code and its results on one page:
+
+1. [Correct a batch effect and check the result](https://julienroyulaval.github.io/DESeq2-MultiBatch/docs/1_batch_correction.html)
+2. [Ask questions with contrasts](https://julienroyulaval.github.io/DESeq2-MultiBatch/docs/2_contrasts.html)
+3. [Complex designs: genotypes, unbalanced groups, size of the batch effect](https://julienroyulaval.github.io/DESeq2-MultiBatch/docs/3_complex_design.html)
+4. [How the example data were made](https://julienroyulaval.github.io/DESeq2-MultiBatch/docs/data_creation.html)
 
 ## Quick start
 
@@ -162,7 +167,7 @@ The dataset is simulated: 1,000 genes and 48 samples from a dioecious plant (XX 
 
 Each cell holds 6 samples per sex. The day 0 controls, present in both batches, make the batch effect measurable.
 
-Each gene is affected by every factor, so there are no true null genes. The data show how the method works and are not a benchmark of error rates. The true log2 fold changes are in `data/fold_changes.csv`, and the [data creation page](https://julienroyulaval.github.io/DESeq2-MultiBatch/docs/JR_data_creation_html_08-09-2025.html) shows every step.
+Each gene is affected by every factor, so there are no true null genes. The data show how the method works and are not a benchmark of error rates. The true log2 fold changes are in `data/fold_changes.csv`, and the [data creation page](https://julienroyulaval.github.io/DESeq2-MultiBatch/docs/data_creation.html) shows every step.
 
 ## Files
 
@@ -171,9 +176,12 @@ Each gene is affected by every factor, so there are no true null genes. The data
 | `R/MultiBatch.R` | The function |
 | `tests/test_MultiBatch.R` | Its tests: `testthat::test_file("tests/test_MultiBatch.R")` |
 | `data/` | `counts.csv`, `coldata.csv` and the true `fold_changes.csv` |
+| `analysis/1_batch_correction.Rmd`, `2_contrasts.Rmd`, `3_complex_design.Rmd` | Code of the three guides |
 | `analysis/data_creation.Rmd` | Creates the example data |
+| `analysis/build_guides.R` | Rebuilds every page and figure: `Rscript analysis/build_guides.R` |
 | `analysis/figures.R` | Draws the two figures above and Supplementary Figure S3 |
-| `docs/` | Workflow guide and data creation page |
+| `R/plot_style.R` | Colours, symbols and plot functions shared by all pages and figures |
+| `docs/` | The guides as web pages. `JR_data_method_v9_15-01-2026.html` and `JR_data_creation_html_08-09-2025.html` are the earlier versions, kept so that existing links still work |
 | `figures/` | Figures of this page and of the article's supplementary material |
 
 Tested with R 4.5.3, DESeq2 1.50.2, limma 3.66.0 and sva 3.58.0.
