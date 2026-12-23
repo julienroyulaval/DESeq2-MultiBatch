@@ -1,0 +1,18 @@
+{
+  "title": "DESeq2-MultiBatch: batch correction for multi-factorial RNA-seq experiments",
+  "description": "<p>R function, example data and guides for DESeq2-MultiBatch, which corrects batch effects in RNA-seq counts from a fitted DESeq2 model, including batch effects that differ between groups. Corrected counts are for visualization and other downstream analyses. Differential expression is tested on the original counts, with batch in the DESeq2 design.</p>",
+  "upload_type": "software",
+  "version": "1.0.0",
+  "access_right": "open",
+  "license": "mit",
+  "language": "eng",
+  "creators": [
+    {"name": "Roy, Julien", "affiliation": "Université Laval", "orcid": "0009-0002-9768-9096"},
+    {"name": "Monthony, Adrian S.", "affiliation": "Université Laval", "orcid": "0000-0003-0536-691X"},
+    {"name": "Torkamaneh, Davoud", "affiliation": "Université Laval", "orcid": "0000-0002-9782-5695"}
+  ],
+  "keywords": ["RNA-seq", "batch effect correction", "DESeq2", "multi-factorial", "gene expression analysis"],
+  "related_identifiers": [
+    {"identifier": "10.1139/gen-2025-0049", "relation": "isSupplementTo", "resource_type": "publication-article"}
+  ]
+}
