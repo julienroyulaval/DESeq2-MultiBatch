@@ -1,0 +1,35 @@
+cff-version: 1.2.0
+message: "If you use DESeq2-MultiBatch, please cite the article below."
+title: "DESeq2-MultiBatch"
+type: software
+license: MIT
+repository-code: "https://github.com/julienroyulaval/DESeq2-MultiBatch"
+authors:
+  - family-names: Roy
+    given-names: Julien
+    orcid: "https://orcid.org/0009-0002-9768-9096"
+  - family-names: Monthony
+    given-names: Adrian S.
+    orcid: "https://orcid.org/0000-0003-0536-691X"
+  - family-names: Torkamaneh
+    given-names: Davoud
+    orcid: "https://orcid.org/0000-0002-9782-5695"
+preferred-citation:
+  type: article
+  title: "DESeq2-MultiBatch: batch correction for multi-factorial RNA-seq experiments"
+  journal: "Genome"
+  year: 2026
+  volume: 69
+  start: 1
+  end: 6
+  doi: "10.1139/gen-2025-0049"
+  authors:
+    - family-names: Roy
+      given-names: Julien
+      orcid: "https://orcid.org/0009-0002-9768-9096"
+    - family-names: Monthony
+      given-names: Adrian S.
+      orcid: "https://orcid.org/0000-0003-0536-691X"
+    - family-names: Torkamaneh
+      given-names: Davoud
+      orcid: "https://orcid.org/0000-0002-9782-5695"

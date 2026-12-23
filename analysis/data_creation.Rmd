@@ -1,0 +1,285 @@
+---
+title: "Data Creation for DESeq2-MultiBatch Overview"
+author: "Julien Roy"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    self_contained: true
+    toc: true
+    toc_depth: 3
+    df_print: paged
+    theme: flatly
+    highlight: zenburn
+    code_folding: show
+    toc_float:
+      collapsed: false
+      smooth_scroll: true
+---
+
+```{r setup, include = FALSE}
+library(knitr)
+library(ggplot2)
+library(DESeq2)
+library(RColorBrewer)
+
+# Files are written to data/ of the repository when the page is knit from analysis/
+out_dir <- if (dir.exists("../data")) "../data" else "."
+
+```
+
+## colData Creation
+```{r dc}
+# colData generation
+colData <- expand.grid(Genotype = c("c1", "c2"),
+                       Sex = c("xx", "xy"),
+                       Day = c("0", "1"),
+                       Batch = c("a", "b"))
+
+# Assign Treatment based on design
+colData$Treatment <- "ctrl"
+colData$Treatment[colData$Day == "1" & colData$Sex == "xy" & colData$Batch == "a"] <- "treat1"
+colData$Treatment[colData$Day == "1" & colData$Sex == "xx" & colData$Batch == "b"] <- "treat2"
+
+# Triple the samples
+colData <- colData[rep(1:nrow(colData), each = 3), ]
+rownames(colData) <- NULL
+
+# Add Sample IDs
+colData$SampleID <- paste0("Sample", 1:nrow(colData))
+
+# Reorder columns
+colData <- colData[, c("SampleID", "Genotype", "Sex", "Day", "Batch", "Treatment")]
+colData$Treatment <- as.factor(colData$Treatment)
+
+head(colData)
+
+write.csv(colData, file = file.path(out_dir, "coldata.csv"), row.names = FALSE, quote = FALSE)
+```
+
+## Generate Counts
+
+### Random Baseline
+```{r}
+set.seed(200)
+
+# Parameters
+n_genes <- 1000  # Number of genes
+n_samples <- nrow(colData)  # Number of samples (columns)
+baseline <- 100
+sd <- 20
+
+row_baselines <- rnorm(n_genes, mean = baseline, sd = sd)
+
+hist(row_baselines, main = "Frequency of baselines (start)", 
+     xlab = "Counts", 
+     ylab = "Frequency", 
+     col = "skyblue", 
+     breaks = 50)
+
+half_normal <- abs(rnorm(n_genes, mean = 0, sd = 2.5))  # Absolute value of a normal distribution centered on 0
+
+row_baselines <- (row_baselines * (1+half_normal))
+
+hist(row_baselines, main = "Frequency of baselines with tail", 
+     xlab = "Counts", 
+     ylab = "Frequency", 
+     col = "skyblue", 
+     breaks = 50)
+
+```
+
+### Design Matrix for Random Effects
+
+```{r}
+set.seed(200)
+
+# Create design matrix, depending on your factors
+design_matrix <- model.matrix(~ Treatment + Day + Batch + Sex + Genotype + Sex:Batch + Sex:Day + Genotype:Treatment + Genotype:Day + Genotype:Batch + Genotype:Sex + Day:Batch, data = colData)
+
+n_factors <- ncol(design_matrix)
+
+# Here, "Genotype:Day + Genotype:Batch + Genotype:Sex + Day:Batch" are added as small interactions (noise), but are not included in the analysis
+
+fold_changes <- matrix(rnorm((n_factors+3) * n_genes, mean = 0, sd = 0.6), nrow = n_factors + 3, ncol = n_genes)
+
+fold_changes[16, ] <- (ifelse((x <- rnorm(ncol(fold_changes), mean = 0.05, sd = 0.1)) < 0, x + 1, x))
+fold_changes[17, ] <- (ifelse((x <- rnorm(ncol(fold_changes), mean = 0.05, sd = 0.1)) < 0, x + 1, x))
+
+# Change values of foldchanges to get PCA of interest
+fold_changes[1, ] <- fold_changes[1, ] * 0 #intercept
+fold_changes[2, ] <- fold_changes[2, ] * 0.9 #trt1
+fold_changes[3, ] <- fold_changes[3, ] * 0.9 #trt2
+fold_changes[4, ] <- fold_changes[4, ] * 1 #day
+fold_changes[5, ] <- fold_changes[5, ] * 1 #batch
+fold_changes[6, ] <- fold_changes[6, ] * 1 #sex
+fold_changes[7, ] <- fold_changes[7, ] * 0.75 #genotype
+fold_changes[8, ] <- 1.1*(fold_changes[16, ]*(fold_changes[8, ]-fold_changes[5, ])) #batch:sex
+fold_changes[9, ] <- 1*(fold_changes[17, ]*(fold_changes[9, ]-fold_changes[4, ])) #day:sex
+# The last two, for interaction terms, are trickier to specify as they must consider that the main factor is applied to all levels of the factor. Otherwise, the spread of effect size would be greater for male plants, for example
+
+# Noise interactions
+fold_changes[10, ] <- fold_changes[10, ] * 0.25 #trt1:c2
+fold_changes[11, ] <- fold_changes[11, ] * 0.25 #trt2:c2
+fold_changes[12, ] <- fold_changes[12, ] * 0.25 #day1:c2
+fold_changes[13, ] <- fold_changes[13, ] * 0.25 #batchb:c2
+fold_changes[14, ] <- fold_changes[14, ] * 0.25 #sexxy:c2
+fold_changes[15, ] <- fold_changes[15, ] * 0.25 #day1:batchb
+
+fold_changes <- fold_changes[1:15, ]
+
+# Save the true log2 fold changes: one row per gene, one column per model coefficient
+true_lfc <- t(fold_changes)
+dimnames(true_lfc) <- list(paste0("G", 1:n_genes), colnames(design_matrix))
+write.csv(round(true_lfc, 6), file = file.path(out_dir, "fold_changes.csv"), quote = FALSE)
+```
+
+### Apply Fold Changes
+
+```{r gene_counts}
+set.seed(200)
+
+# Create the gene_expression matrix by replicating each row baseline across all columns
+gene_expression <- matrix(rep(row_baselines, each = n_samples), nrow = n_genes, ncol = n_samples, byrow = TRUE)
+variation <- matrix(runif(n = nrow(gene_expression) * ncol(gene_expression), min = -0.25, max = 0.25), nrow = nrow(gene_expression), ncol = ncol(gene_expression))
+
+gene_expression <- (gene_expression * exp(variation))
+rownames(gene_expression) <- paste0("G", 1:n_genes)
+
+# Apply fold changes to the baseline expression
+for (i in 1:nrow(colData)) {
+  sample_id <- rownames(colData)[i]
+  design_vector <- as.numeric(design_matrix[sample_id, ])
+  
+  # Compute the fold change effect for each gene
+  gene_fold_effects <- colSums(sweep(fold_changes, 1, design_vector, "*"))
+  
+  # Apply the fold changes to the baseline
+  gene_expression[, i] <- gene_expression[, i] * 2^(gene_fold_effects)
+}
+
+
+```
+
+### Add Random Variations
+
+```{r random, warning=FALSE}
+set.seed(100)
+
+# Ensure each gene count gets slightly modified while preserving overall trends to distinguish between identical samples
+
+# RF1 to approximate gene count distribution with mean/variance
+random_factors <- matrix(rnorm(length(gene_expression), mean = 0, sd = 10/gene_expression + 0.01),
+            nrow = nrow(gene_expression), ncol = ncol(gene_expression))
+
+# RF2 of reglar normal distribution as noise
+random_factors_2 <- matrix(rnorm(n = nrow(gene_expression) * ncol(gene_expression), mean = 0, sd = 0.3), nrow = nrow(gene_expression), ncol = ncol(gene_expression))
+
+gene_expression <- (gene_expression * exp(random_factors_2))
+
+gene_expression <- (gene_expression * exp(random_factors))
+
+gene_expression[gene_expression < 0] <- 0 # To avoid negative values
+
+gene_expression <- round(gene_expression) # Integer
+
+# Convert gene_expression to a data frame
+gene_expression_df_plot <- data.frame(gene_expr = as.vector(gene_expression))
+
+ggplot(gene_expression_df_plot, aes(x = gene_expr)) +
+  geom_histogram(bins = 50, fill = "skyblue", color = "black") +
+  scale_x_log10() +  # Set the x-axis to logarithmic scale
+  labs(
+    title = "Frequency of Final Gene Expression",
+    x = "Counts (log scale)",
+    y = "Frequency"
+  ) +
+  theme_minimal()
+
+# Save the counts (columns 1 to 48 are Sample1 to Sample48)
+counts_out <- gene_expression
+colnames(counts_out) <- 1:n_samples
+write.csv(counts_out, file = file.path(out_dir, "counts.csv"), quote = FALSE)
+
+```
+
+## Create dds object (DESeq2)
+
+```{r deseq}
+# Construct the design
+design <- ~ Day + Batch + Genotype + Sex + Sex:Batch + Sex:Day + Treatment
+
+# construct a DESeqDataSet object
+dds <- DESeqDataSetFromMatrix(countData = gene_expression,
+                                  colData = colData,
+                                  design = design)
+
+# Define reference value for each factor (needed for simplicity, helps calling for contrasts)
+dds$Genotype <- relevel(dds$Genotype, ref = "c1")
+dds$Sex <- relevel(dds$Sex, ref = "xx")
+dds$Batch <- relevel(dds$Batch, ref = "a")
+dds$Day <- relevel(dds$Day, ref = "0")
+dds$Treatment <- relevel(dds$Treatment, ref = "ctrl")
+
+# Run DESeq
+dds <- DESeq(dds)
+
+```
+
+## Plot PCA
+
+```{r PCA2}
+# Perfom VST
+vsd <- vst(dds, blind = FALSE)
+
+# Access the colData from the DESeqTransform object in order to add a grouping column (for sample visualisation)
+colData_vsd <- as.data.frame(colData(vsd))
+
+# Create a new column by concatenating the "Sex", "Day", and "Treatment" columns
+colData_vsd$Group <- paste(colData_vsd$Batch, colData_vsd$Sex, colData_vsd$Day, colData_vsd$Treatment, sep = "_")
+
+# Update the colData in the vsd_interest object with the new column
+colData(vsd) <- DataFrame(colData_vsd)
+
+# Define custom order for groups
+custom_order <- c("a_xx_0_ctrl", "b_xx_0_ctrl", 
+                  "a_xy_0_ctrl", "b_xy_0_ctrl",
+                  "a_xx_1_ctrl", "b_xx_1_treat2", 
+                  "a_xy_1_treat1", "b_xy_1_ctrl")
+
+# Create PCA data
+pcaData <- plotPCA(vsd, intgroup = c("Group", "Genotype"), returnData = TRUE)
+
+percentVar <- round(100 * attr(pcaData, "percentVar"))
+
+pcaData$Group <- factor(pcaData$Group, levels = custom_order)
+
+# Define custom labels for groups
+custom_labels <- c("Ctrl XX Batch A Day 0", "Ctrl XX Batch B Day 0",
+                   "Ctrl XY Batch A Day 0", "Ctrl XY Batch B Day 0",
+                   "Ctrl XX Batch A Day 1", "Treat. XX Batch B Day 1",
+                   "Treat. XY Batch A Day 1", "Ctrl XY Batch B Day 1")
+
+palette_colors <- brewer.pal(min(12, length(unique(pcaData$Group))), "Dark2")
+
+pca_plot <- ggplot(pcaData, aes(x = PC1, y = PC2, color = Group, group = Group)) +
+  geom_point(aes(shape = Genotype), size = 3) +
+  xlab(paste0("PC1: ", percentVar[1], "% variance")) +
+  ylab(paste0("PC2: ", percentVar[2], "% variance")) +
+  coord_fixed() +
+  scale_color_manual(values = palette_colors, labels = custom_labels) +
+  guides(color = guide_legend(override.aes = list(size = 4))) +
+  theme(
+    panel.background = element_blank(),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    axis.line = element_line())
+
+print(pca_plot)
+
+```
+
+## Session information
+
+```{r session}
+sessionInfo()
+```
